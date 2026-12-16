@@ -1,0 +1,27 @@
+# Run manually from the workspace root. This builds and publishes an image;
+# creating or updating a Cloud Run service is a separate operation.
+steps:
+  - id: build-portal
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - --pull
+      - --tag
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/portal:$BUILD_ID'
+      - .
+  - id: smoke-test-portal
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - deploy/cloudbuild_smoke.sh
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/portal:$BUILD_ID'
+
+# Cloud Build publishes only after every preceding build/smoke step succeeds.
+images:
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/portal:$BUILD_ID'
+substitutions:
+  _REGION: us-central1
+  _REPOSITORY: de-portal
+options:
+  logging: CLOUD_LOGGING_ONLY
+timeout: 1800s

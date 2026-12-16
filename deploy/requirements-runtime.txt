@@ -1,0 +1,4 @@
+# Runtime dependencies only; pytest and workbook tooling belong in development.
+psycopg2-binary==2.9.13
+python-dotenv==1.2.4
+python-docx==1.2.0
