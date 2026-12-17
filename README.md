@@ -2,15 +2,22 @@
 
 An Angular and Java Spring Boot website for the existing `barkr-database-qa` engine. The portal follows the black-and-gold workspace and inline execution workflow in `Barkr_DE_Portal.pptx`, scoped to automated QA.
 
-From this folder, run:
+From this folder, on Windows run:
 
 ```powershell
 .\Start-Portal.ps1
 ```
 
+On macOS or Linux (Python 3.12, Node 24, JDK 17+):
+
+```bash
+cd barkr-qa-portal && uv venv --python 3.12 .venv && VIRTUAL_ENV=$PWD/.venv uv pip install -r ../barkr-database-qa/requirements.txt
+cd frontend && npm ci && npm run build && cd ../backend && ./mvnw spring-boot:run
+```
+
 Open **http://127.0.0.1:8080**. Keep the terminal open; Ctrl+C stops the server. The script builds Angular, runs the backend tests, packages the frontend into Spring Boot, and serves both from one address. The initial build downloads dependencies. Later, ` .\Start-Portal.ps1 -SkipBuild` starts the existing build.
 
-All pipeline stages use the workspace-root `.env` for database configuration (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`). Use **Configuration → Database connection** to choose a Cloud SQL instance, database, and user, or enter a manual connection. Cloud SQL lists come from the installed `gcloud` CLI and its signed-in account. **Test connection** performs a read-only connection check; **Save settings** updates `.env` for new portal runs without restarting. Passwords are masked, the eye button reveals only the password you enter, and leaving it blank preserves the saved password for the same host and user. Settings cannot be saved during an active pipeline.
+All pipeline stages use the workspace-root `.env` for database configuration (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`). Use **Configuration → Database connection** to choose a Cloud SQL instance, database, and user, or enter a manual connection. Cloud SQL lists come from the installed `gcloud` CLI and its signed-in account. **Test connection** performs a read-only connection check; **Save settings** updates `.env` for new portal runs without restarting. Passwords are masked, the eye button reveals only the password you enter, and leaving it blank preserves the saved password for the same host and user. Settings cannot be saved during an active pipeline. On the hosted portal (`PORTAL_MANAGED_CONFIG=true`) the connection and the mapping files are managed by the deployment and shown read-only; change them through the GitHub Environment or a pull request.
 
 The Windows launcher also reads `JAVA_HOME` from `.env`. To configure a new workspace, copy [.env.example](.env.example) to `.env` and fill in the values. Nested `.env` files are not loaded. Portal runs use the current root `.env` even if the launcher inherited older database variables; standalone CLI runs retain explicit environment overrides. The real `.env` is ignored by version control. Restart the backend after changing launcher settings such as `JAVA_HOME`.
 
@@ -20,48 +27,41 @@ The copied QA engine remains in `barkr-database-qa/`. Its original source projec
 
 The portal defaults to **JSON -> SOT validation -> Load to DB -> Database QA -> Reports**. SOT errors block loading; loading errors block database QA. Listing limits and individual selections determine which records are loaded and verified after the complete file passes SOT. The mode selector also offers SOT with local JSON QA, read-only Database QA, and explicit Load only. Every database stage uses the shared root `.env`. See the [push stage](pushing_data_to_db/README.md) and [SOT checker](sot_checker/README.md).
 
-## Container packaging and manual Cloud Build
+## Deployment
 
-The root [Dockerfile](Dockerfile) builds Angular with Node 24, packages the generated frontend inside the Spring Boot Java 17 JAR, and installs that JAR alongside Python 3.12 and the QA, SOT, and database loader packages. Their relative workspace paths are preserved. The image includes the engine entry points, SQL/schema references, asset mappings, SOT guidelines, bridge, review tools, and report generation dependencies. The web server serves the frontend and API from one port; `ng serve` is not used in the container.
+Production runs on one Compute Engine VM in the `barkr-de-portal` GCP project. The data stays in `barker-365316`: the Cloud SQL instance `barker`, and the bucket `barkr-de-portal-runtime`, which holds every file the portal keeps (accounts, run history, uploads, reviews, reports).
 
-The runtime uses a non-root user. `PORTAL_HOST=0.0.0.0` is set in the image. Spring Boot uses Cloud Run's `PORT` variable when present, then `PORTAL_PORT`, then port 8080. The default writable runtime directory is `/app/runtime`; it is temporary unless a compatible persistent store is configured. Secure cookies are enabled by default for HTTPS hosting.
+| Branch | What happens on push |
+|---|---|
+| `development` | All tests (Python with PostgreSQL, Angular, Spring Boot), the container image build and smoke test, and workflow/shell/Compose lint. Nothing deploys. |
+| `main` | The same checks; then, only if all passed, the tested image is released to production through the GitHub Environment `production`. |
 
-The [.gcloudignore](.gcloudignore) and [.dockerignore](.dockerignore) allow only the required source and build files. Local `.env` files, cloud credentials, virtual environments, installed dependencies, previous build outputs, uploaded JSON, account files, execution history, and generated reports are excluded. Existing local data is not migrated by building this image. Supply database credentials as runtime configuration/secrets, rather than placing them in the image or build arguments.
+How a release works ([.github/workflows/ci-cd.yml](.github/workflows/ci-cd.yml), [infra/vm/](infra/vm/)):
 
-From **the workspace root**, after signing in to GCP, run:
+1. GitHub Actions signs in to GCP with Workload Identity Federation (no keys).
+2. It pushes the image to Artifact Registry, tagged by commit, and copies the GitHub secret `DB_PASSWORD` into Secret Manager.
+3. It runs [infra/vm/deploy.sh](infra/vm/deploy.sh) on the VM over IAP. The VM runs three containers:
+   - Caddy, for HTTPS;
+   - the portal;
+   - the Cloud SQL Auth Proxy.
 
-```powershell
-gcloud auth login
-gcloud builds submit . --project=barker-365316 --region=us-central1 --config=cloudbuild.yaml
-```
+   The bucket is mounted with Cloud Storage FUSE.
+4. A release waits for any running pipeline to finish, and rolls back automatically if the new version isn't healthy.
 
-The [Cloud Build configuration](cloudbuild.yaml) builds the Linux image, starts an isolated container, and runs a read-only smoke check. The smoke check uses port **18080** to verify the `PORT` setting, checks packaged engine files and all eight loader imports, confirms that Angular routes and the session/CSRF endpoint work, and checks that execution history and reports require sign-in. Fresh administrator setup is allowed only for this isolated test. It does not create accounts, submit pipeline runs, or connect to the business database.
+One-time setup: read, then run [infra/gcp/bootstrap.sh](infra/gcp/bootstrap.sh). It prints the DNS record and the GitHub Environment variables to set. Operations (logs, rollback, the first admin account, rotating the password, resizing): `.claude/skills/vm-release/SKILL.md`.
 
-Only after those checks pass does Cloud Build publish:
+The [Dockerfile](Dockerfile) builds Angular with Node 24, packs it into the Spring Boot (Java 17) JAR, and installs that JAR with Python 3.12 and the QA, SOT and loader packages, keeping their relative paths. The image runs as a non-root user (uid 10001). [infra/container/smoke.sh](infra/container/smoke.sh) checks a built image: packaged files, startup on a non-default port, Angular routes, CSRF, and that history and reports require sign-in. It never connects to a database.
 
-```text
-us-central1-docker.pkg.dev/barker-365316/de-portal/portal:BUILD_ID
-```
+For a local Docker check:
 
-Replace `BUILD_ID` with the ID shown by Cloud Build. This gives each manual build its own tag. To use another existing Artifact Registry repository or region, pass `--substitutions=_REGION=us-central1,_REPOSITORY=de-portal`. The Artifact Registry repository must already exist. The selected Cloud Build service account needs permission to write images there and write build logs; the submitting user needs permission to submit builds and use that build identity. No GitHub workflow or GitHub federation is required for this manual build.
-
-Packaging was verified on December 16, 2026: [Cloud Build 5d41b7c6-7ae7-480f-a404-22817aad9290](https://console.cloud.google.com/cloud-build/builds;region=us-central1/5d41b7c6-7ae7-480f-a404-22817aad9290?project=barker-365316) completed successfully, including the Linux container startup smoke check, and published:
-
-```text
-us-central1-docker.pkg.dev/barker-365316/de-portal/portal:5d41b7c6-7ae7-480f-a404-22817aad9290
-```
-
-The verified immutable digest is `sha256:29c3bbc6c99ead3495f955edc8fc62c471e8836c384c9fa06a696d158040b6d9`. Local verification also passed all 79 backend tests and eight smoke-check tests. This build used only the reviewed application source upload and did not deploy a Cloud Run service or access the business database.
-
-The build does not deploy a Cloud Run service. It checks image packaging/startup, not the complete engine test suite or production database connectivity. Run the application's normal tests separately before a release. The persistent-storage design for accounts/history/reviews/reports, durable background pipeline execution, database networking/secrets, and production administrator setup remain separate Cloud Run readiness work.
-
-For a local Docker check, if Docker is installed:
-
-```powershell
+```bash
 docker build -t barkr-qa-portal:local .
+bash infra/container/smoke.sh barkr-qa-portal:local
 docker run --rm --name barkr-qa-portal -p 127.0.0.1:8080:8080 -e PORTAL_COOKIE_SECURE=false -v portal-local-runtime:/app/runtime barkr-qa-portal:local
 ```
 
-Open `http://127.0.0.1:8080`. For a fresh local container, read its initial administrator setup key in another terminal with `docker exec barkr-qa-portal cat /app/runtime/auth/setup-token.txt`. The named volume retains local runtime files between container launches; it does not migrate existing workstation history and does not configure cloud storage. Use secure cookies with HTTPS in cloud deployments.
+Open `http://127.0.0.1:8080`. To create the first administrator, read the one-time key with `docker exec barkr-qa-portal cat /app/runtime/auth/setup-token.txt`.
 
-For details, see Google's [container build guide](https://docs.cloud.google.com/build/docs/building/build-containers) and [Cloud Run runtime contract](https://docs.cloud.google.com/run/docs/container-contract).
+## Working with Claude Code
+
+[CLAUDE.md](CLAUDE.md) (plus one per component) and the skills in [.claude/skills/](.claude/skills/) describe how to work on this repo: running and testing it, changing SOT rules and loaders, database safety, and shipping. Third-party skills are vendored unedited; see [.claude/skills/THIRD_PARTY.md](.claude/skills/THIRD_PARTY.md).

@@ -1,0 +1,31 @@
+# Cloud Storage FUSE settings for the portal's bucket (barkr-de-portal-runtime in
+# barker-365316), mounted at /mnt/gcs/de-portal by de-portal-gcsfuse.service.
+# Background: .claude/skills/google-cloud-storage-fuse.
+#
+# - The bucket uses hierarchical namespace, so the file and folder renames the
+#   portal uses for atomic saves are atomic in the bucket too.
+# - This VM is the only writer to runtime/, but people add files to sources/
+#   with `gcloud storage cp`, so caches use short, finite TTLs (never -1).
+# - There is no file locking: never run a second VM against the same bucket.
+file-system:
+  uid: 10001        # the portal container's user
+  gid: 10001
+  file-mode: 640
+  dir-mode: 750
+  # Files being written are staged here (VM disk) when they can't stream.
+  temp-dir: /var/lib/de-portal/gcsfuse-tmp
+
+metadata-cache:
+  ttl-secs: 60
+  negative-ttl-secs: 5
+  stat-cache-max-size-mb: 128
+
+# Read cache on the VM disk: review indexes and reports are read repeatedly.
+cache-dir: /var/cache/gcsfuse
+file-cache:
+  max-size-mb: 10240
+  cache-file-for-range-read: true
+
+logging:
+  severity: warning
+  format: json

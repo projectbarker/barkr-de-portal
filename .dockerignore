@@ -2,11 +2,11 @@
 **
 !Dockerfile
 !.dockerignore
-!cloudbuild.yaml
-!deploy/
-!deploy/requirements-runtime.txt
-!deploy/container_smoke.py
-!deploy/cloudbuild_smoke.sh
+!infra/
+!infra/container/
+!infra/container/requirements-runtime.txt
+!infra/container/container_smoke.py
+!infra/container/entrypoint.sh
 !barkr-qa-portal/
 !barkr-qa-portal/frontend/
 !barkr-qa-portal/frontend/package.json

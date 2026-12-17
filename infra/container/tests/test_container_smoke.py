@@ -14,7 +14,7 @@ spec.loader.exec_module(smoke)
 @pytest.fixture
 def portal():
     responses = {
-        '/api/health': (200, {'status': 'UP', 'engineAvailable': True, 'bridgeAvailable': True}),
+        '/api/health': (200, {'status': 'UP', 'engineAvailable': True, 'bridgeAvailable': True, 'runActive': False}),
         '/api/auth/session': (200, {'csrfToken': 'test-csrf', 'setupRequired': True, 'user': None}),
         '/api/runs': (401, {}), '/api/reports': (401, {}),
     }
@@ -47,11 +47,13 @@ def test_isolated_fresh_container_is_checked_without_creating_accounts_or_runs(p
     assert set(methods) == {'GET'}
 
 
-@pytest.mark.parametrize('problem', ['engine', 'frontend', 'csrf', 'history', 'reports'])
+@pytest.mark.parametrize('problem', ['engine', 'run-active', 'frontend', 'csrf', 'history', 'reports'])
 def test_incomplete_or_unprotected_container_is_rejected(portal, problem):
     base, responses, _methods = portal
     if problem == 'engine':
         responses['/api/health'][1]['engineAvailable'] = False
+    elif problem == 'run-active':
+        responses['/api/health'][1].pop('runActive')
     elif problem == 'frontend':
         responses['/history'] = (404, b'Not found')
     elif problem == 'csrf':

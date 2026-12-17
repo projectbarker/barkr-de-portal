@@ -29,3 +29,5 @@ barkr-database-qa/reports/
 barkr-database-qa/barkr-qa-portal/
 output/Barkr_QA_Portal_Deployment_Team_Guide.docx
 output/Barkr_QA_Portal_Google_Cloud_Deployment_Guide.docx
+**/*.pyc
+.claude/settings.local.json

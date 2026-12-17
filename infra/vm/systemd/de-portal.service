@@ -1,0 +1,16 @@
+# Runs the portal's Docker Compose stack. Requires the bucket mount, so the
+# portal stops if the mount goes away instead of writing to the VM disk.
+[Unit]
+Description=Barkr DE portal (Docker Compose: portal, Cloud SQL proxy, Caddy)
+Requires=docker.service de-portal-gcsfuse.service
+After=docker.service de-portal-gcsfuse.service network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/de-portal/deploy.sh start
+ExecStop=/opt/de-portal/deploy.sh stop
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,24 @@
+# HTTPS front door for the DE portal. Caddy obtains and renews the certificate
+# for PORTAL_HOSTNAME by itself, as long as the DNS A record points at the VM's
+# static IP and ports 80/443 are open.
+{$PORTAL_HOSTNAME} {
+	encode zstd gzip
+
+	# The portal accepts uploads up to 1 GB (PORTAL_MAX_UPLOAD_MB); allow a
+	# little room for multipart overhead. The portal enforces the real limit.
+	request_body {
+		max_size 1100MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	# Streams requests and responses, so 1 GB uploads and large report
+	# downloads are not buffered here. Caddy sets X-Forwarded-For/-Proto/-Host
+	# and keeps the original Host header.
+	reverse_proxy portal:8080
+
+	log
+}

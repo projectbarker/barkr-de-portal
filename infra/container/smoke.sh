@@ -14,7 +14,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Deliberately use a nondefault port to test Cloud Run's PORT contract.
-# No production credentials, database, input files, or persistent volume is used.
+# Runs on the GitHub Actions runner against the image CI just built.
+# A nondefault PORT proves the server honours it. No production credentials,
+# database, input files, or persistent volume is used.
 docker run --detach --name "$container" --env PORT=18080 "$image" >/dev/null
 docker exec "$container" python /app/container_smoke.py --url http://127.0.0.1:18080 --allow-setup
