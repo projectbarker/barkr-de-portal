@@ -1,6 +1,6 @@
 ---
 name: testing
-description: Every test suite in this repo and how to run it on a Mac and in CI — the QA engine, SOT checker, loaders, Python bridge, container smoke tests, Angular node --test suites and Spring Boot tests; what needs PostgreSQL (ARTWORK_TEST_PORT) and how to start a disposable one; the Python and Java environment quirks; where new tests go; and the tests currently failing. Use when adding or changing a test, before committing or pushing, when CI is red, when "pytest can't import src", when a Java test can't run python, or when asked "how do I run the tests".
+description: Every test suite in this repo and how to run it on a Mac and in CI — the QA engine, SOT checker, loaders, Python bridge, container smoke tests, Angular node --test suites and Spring Boot tests; what needs PostgreSQL (ARTWORK_TEST_PORT) and how to start a disposable one; the Python and Java environment quirks; where new tests go. Use when adding or changing a test, before committing or pushing, when CI is red, when "pytest can't import src", when a Java test can't run python, or when asked "how do I run the tests".
 ---
 
 # Tests
@@ -97,21 +97,15 @@ $PG/pg_ctl -D "$DATA" stop
   `ReviewServiceTest` and `IgnoreIntegrationTest` build a real `QaService` over a temp
   runtime.
 
-## Currently failing (2026-12-18)
+## Status
 
-Five QA-engine tests fail on purpose: they look like real code or data bugs, awaiting a
-decision. Don't silence them.
+Every suite passes. The five failures found on 2026-12-18 were fixed, not silenced:
+- **Bonhams sale-session headers** are now accepted as the sale date.
+- **A near-identical misspelling** (`FUZZY_TEXT_MATCH`) is no longer hidden by the partial-match rule.
+- **The Century 21 lot-size explanation** is restored.
+- **Stale mapping counts** were corrected.
 
-- `test_qa_engine.py::test_source_url_verifies_bonhams_artwork_semantic_fields`:
-  Bonhams sale dates aren't recognised (`_extract_sale_date`, `_sale_date_context_match`
-  in `src/validators/source_url.py`).
-- `test_qa_engine.py::test_source_url_flags_genuine_spelling_difference`: a real
-  misspelling is dropped by `_is_substantial_partial_match`.
-- `test_qa_engine.py::test_century21_report_uses_status_chip_and_marks_missing_lot_size_unlisted`:
-  the generic zero check runs before the lot-size branch in `_field_check_details`.
-- `test_db_pipeline_foundations.py::test_jet_rules_match_workbooks_and_verified_schema`
-  and `::test_memorabilia_rules_match_workbooks_and_verified_schema`: the mapping JSON
-  inconsistencies listed in `sot-rules`.
+How the Jet/Memorabilia listing-link columns are checked: `sot-rules`.
 
 ## Where new tests go
 

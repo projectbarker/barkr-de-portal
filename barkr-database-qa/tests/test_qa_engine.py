@@ -2131,6 +2131,20 @@ def test_source_url_allows_supported_catalogue_reference(monkeypatch):
     assert result.issues == []
 
 
+def test_sale_date_comes_from_a_bonhams_session_header_only_with_sale_context():
+    url = "https://www.bonhams.com/auction/31873/lot/215/example/"
+    header = "LOT 215\nJonas Wood\n13 April 2026, 12:00 EDT\nNew York\nSold for US$5,120 inc. premium"
+    assert _extract_source_fields(f"<html><body>{header}</body></html>", url)["sale_date"] == "13 April 2026"
+
+    # The same date line without a sale location or result after it is not sale context.
+    lonely = "LOT 215\nJonas Wood\n13 April 2026, 12:00 EDT\nSpeaker Still Life\nScreenprint in colors"
+    assert _extract_source_fields(f"<html><body>{lonely}</body></html>", url).get("sale_date") is None
+
+    # A date inside the lot description or provenance is never taken as the sale date.
+    described = "LOT 215\nJonas Wood\nPrinted 13 April 2019 in Los Angeles\nNew York\nSold for US$5,120"
+    assert _extract_source_fields(f"<html><body>{described}</body></html>", url).get("sale_date") is None
+
+
 def test_source_url_flags_genuine_spelling_difference(monkeypatch):
     lot_url = "https://www.bonhams.com/auction/31873/lot/6/francisco-jose-de-goya-y-lucientes/"
     page_html = """

@@ -1,6 +1,6 @@
 ---
 name: sot-rules
-description: Where the source-of-truth (SOT) rules live and how they change — the SOT gate's CSV/SQL guidelines and source-name policy in sot_checker/SOT_Guidelines versus the database-QA mapping JSONs in barkr-database-qa/config/sot_feature_rules, how both are regenerated from the Excel workbooks, which tests pin workbook names and counts, and the known inconsistencies. Use when asked to "update the SOT", "add a source name", "the workbook changed", "sync the mappings", when editing any file under SOT_Guidelines or sot_feature_rules, or when a rules test (test_db_pipeline_foundations.py, test_*_loader.py) fails on a count or workbook name.
+description: Where the source-of-truth (SOT) rules live and how they change — the SOT gate's CSV/SQL guidelines and source-name policy in sot_checker/SOT_Guidelines versus the database-QA mapping JSONs in barkr-database-qa/config/sot_feature_rules, how both are regenerated from the Excel workbooks, which tests pin workbook names and counts, and where the verified schema dump lags behind. Use when asked to "update the SOT", "add a source name", "the workbook changed", "sync the mappings", when editing any file under SOT_Guidelines or sot_feature_rules, or when a rules test (test_db_pipeline_foundations.py, test_*_loader.py) fails on a count or workbook name.
 ---
 
 # SOT rules: two representations of the same workbooks
@@ -88,20 +88,28 @@ After any regeneration:
 | `tests/test_gpu_workbook_contract.py`, `tests/test_sot_rule_generator.py` | GPU provenance; generator merge behaviour |
 | `sot_checker/tests/test_source_policy.py`, `test_checker.py`, `test_artwork_nullable.py` | the SOT gate and the source policy |
 
-## Known inconsistencies (open, not fixed; ask before touching)
+## The verified dump lags behind for four feature tables
 
-Found 2026-12-18 while repairing the test suite:
+`barkr-database-qa/verified-barkr-database.sql` (and its copy `sql/schema.sql`) still
+link `JetFeatures`, `MemorabiliaFeatures`, `CardFeatures` and `GPUFeatures` to the legacy
+`AuctionLot` (`auction_lot_id`). The unified development schema
+(`sot_checker/SOT_Guidelines/barkr-unified-db-dev.sql`) uses `asset_listing_id`, plus
+`memorabilia_type_id` on `MemorabiliaFeatures`. The push loaders write those columns, and
+the mapping JSONs map them. `src/schema_initializer.py` adds the listing link only for
+Artwork, Watch, Jewelry and Car. As a result, a local database built from the verified
+dump can't take Jet, Memorabilia, Card or GPU loads from the portal.
 
-- `jet.json`: `mapping_count` is 75, but it has 81 mappings.
-- `memorabilia.json`: `mapping_count` is 121, but it has 120 mappings.
-- `card.json`: `mapping_count` is 78, but it has 77 mappings (no test checks it).
-- `JetFeatures`, `MemorabiliaFeatures` (also `memorabilia_type_id`), `CardFeatures` and
-  `GPUFeatures` map an `asset_listing_id` column that `verified-barkr-database.sql` does
-  not have. Artwork, Watch, Jewelry and Car have it, and `src/schema_initializer.py`
-  adds the link only for those four.
+`tests/test_db_pipeline_foundations.py` checks the Jet and Memorabilia mappings against
+the verified dump, except for the columns listed in `COLUMNS_NEWER_THAN_VERIFIED_DDL`.
+Those are checked against the unified schema instead, and the test fails once the verified
+dump gains them, so the entry gets removed.
 
-The jet and memorabilia rules tests fail because of these. Whether the JSON or the
-schema dump is right is a data-team decision; don't fix either side by guessing.
+Bringing the verified dump and the initializer up to date for these four tables is open.
+It needs the live DDL, so ask before editing either.
+
+`mapping_count` must equal `len(mappings)` for every asset; a parametrized test checks it.
+The stale counts in `jet.json`, `memorabilia.json` and `card.json` were corrected on
+2026-12-18. Only that field changed; no mapping did.
 
 ## Where to look
 

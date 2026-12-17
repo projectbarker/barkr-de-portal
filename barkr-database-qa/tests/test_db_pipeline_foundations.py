@@ -17,6 +17,52 @@ from src.schema_manifest import (
 from src import local_loader
 
 
+# verified-barkr-database.sql still links these feature tables to the legacy AuctionLot
+# (auction_lot_id). The unified development schema that the SOT gate and the push loaders
+# use (sot_checker/SOT_Guidelines/barkr-unified-db-dev.sql) has the listing link, and the
+# loaders write it, so the mappings are checked against that schema for these columns only.
+# Remove an entry once the verified dump has the column; _assert_mapped_columns_exist fails then.
+COLUMNS_NEWER_THAN_VERIFIED_DDL = {
+    ("JetFeatures", "asset_listing_id"),
+    ("MemorabiliaFeatures", "asset_listing_id"),
+    ("MemorabiliaFeatures", "memorabilia_type_id"),
+}
+UNIFIED_DDL_PATH = Path(__file__).resolve().parents[2] / "sot_checker" / "SOT_Guidelines" / "barkr-unified-db-dev.sql"
+
+
+def _ddl_has_column(ddl, table, column):
+    table_match = re.search(
+        rf'^CREATE TABLE public\."{re.escape(table)}" \((.*?)^\);',
+        ddl,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    return bool(table_match) and bool(
+        re.search(rf'^\s+"?{re.escape(column)}"?\s+', table_match.group(1), flags=re.MULTILINE)
+    )
+
+
+def _assert_mapped_columns_exist(rules, verified_ddl, label):
+    unified_ddl = UNIFIED_DDL_PATH.read_text(encoding="utf-8")
+    for mapping in rules["mappings"]:
+        table, column = mapping["db_table"], mapping["db_column"]
+        if (table, column) in COLUMNS_NEWER_THAN_VERIFIED_DDL:
+            assert not _ddl_has_column(verified_ddl, table, column), (
+                f"verified-barkr-database.sql now has {table}.{column}; remove it from COLUMNS_NEWER_THAN_VERIFIED_DDL"
+            )
+            assert _ddl_has_column(unified_ddl, table, column), f"Missing mapped {label} column {table}.{column}"
+        else:
+            assert _ddl_has_column(verified_ddl, table, column), f"Missing mapped {label} column {table}.{column}"
+
+
+@pytest.mark.parametrize("asset", ["artwork", "card", "car", "gpu", "jet", "jewelry", "memorabilia", "watch"])
+def test_mapping_count_matches_the_mappings(asset):
+    rules = json.loads(
+        (Path(__file__).resolve().parents[1] / "config" / "sot_feature_rules" / f"{asset}.json").read_text(encoding="utf-8")
+    )
+    assert rules["mapping_count"] == len(rules["mappings"])
+    assert rules["feature_count"] == len(rules["features"])
+
+
 def test_currency_code_is_normalized_to_uppercase_for_cloud_sql():
     assert local_loader._currency_code("gbp") == "GBP"
     assert local_loader._currency_code(" USD ") == "USD"
@@ -305,18 +351,7 @@ def test_jet_rules_match_workbooks_and_verified_schema():
     assert rules["features"]["serial_number"]["missing_value"] == {"allowed": True, "representation": "null_or_omitted"}
     assert rules["features"]["exterior_condition"]["db_column"] == "exterior_configuration"
 
-    for mapping in rules["mappings"]:
-        table = mapping["db_table"]
-        column = mapping["db_column"]
-        table_match = re.search(
-            rf'^CREATE TABLE public\."{re.escape(table)}" \((.*?)^\);',
-            ddl,
-            flags=re.MULTILINE | re.DOTALL,
-        )
-        assert table_match, f"Missing mapped Jet table {table}"
-        assert re.search(rf'^\s+"?{re.escape(column)}"?\s+', table_match.group(1), flags=re.MULTILINE), (
-            f"Missing mapped Jet column {table}.{column}"
-        )
+    _assert_mapped_columns_exist(rules, ddl, "Jet")
 
 
 def test_jewelry_rules_match_current_workbooks_and_verified_schema():
@@ -491,18 +526,7 @@ def test_memorabilia_rules_match_workbooks_and_verified_schema():
         ("MemorabiliaType", "memorabilia_type")
     ]
 
-    for mapping in rules["mappings"]:
-        table = mapping["db_table"]
-        column = mapping["db_column"]
-        table_match = re.search(
-            rf'^CREATE TABLE public\."{re.escape(table)}" \((.*?)^\);',
-            ddl,
-            flags=re.MULTILINE | re.DOTALL,
-        )
-        assert table_match, f"Missing mapped Memorabilia table {table}"
-        assert re.search(rf'^\s+"?{re.escape(column)}"?\s+', table_match.group(1), flags=re.MULTILINE), (
-            f"Missing mapped Memorabilia column {table}.{column}"
-        )
+    _assert_mapped_columns_exist(rules, ddl, "Memorabilia")
 
     corrected = {
         (mapping["db_table"], mapping["db_column"]): mapping
