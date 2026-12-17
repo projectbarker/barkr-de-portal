@@ -1218,7 +1218,7 @@ def test_source_url_creation_year_compares_expected_value(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             "https://example.com/lot-215": {
                 "text": "Speaker Still Life, 2019 Screenprint in colors on wove paper.",
                 "fields": {
@@ -1258,7 +1258,7 @@ def test_source_url_requires_exact_lot_url(monkeypatch):
     assert result.issues == []
 
 
-def test_source_url_reports_not_verifiable_without_forcing_mismatch(monkeypatch):
+def test_source_url_reports_missing_evidence_as_not_found_without_forcing_mismatch(monkeypatch):
     class FakeCursor:
         def __enter__(self):
             return self
@@ -1288,7 +1288,7 @@ def test_source_url_reports_not_verifiable_without_forcing_mismatch(monkeypatch)
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             "https://example.com/lot/10": {
                 "text": "Lot 10\nTitle: Untitled",
                 "fields": {"lot_number": "Lot 10", "search_text": "Lot 10\nTitle: Untitled"},
@@ -1297,9 +1297,12 @@ def test_source_url_reports_not_verifiable_without_forcing_mismatch(monkeypatch)
         },
     )
     result = validate(FakeConn(), {"artwork": table}, {"severities": {"source_verification_not_verifiable": "WARNING"}}, "run-1")
+    # Binary PASS/FAIL report policy: a field the page gives no evidence for is a FAIL
+    # (SRC-VERIFY-NOT-FOUND), not a contradiction (SRC-VERIFY-MISMATCH) and not a PASS.
     assert len(result.issues) == 1
-    assert result.issues[0].status == "NOT_VERIFIABLE"
-    assert result.issues[0].rule_id == "SRC-VERIFY-NOT-VERIFIABLE"
+    assert result.issues[0].status == "FAIL"
+    assert result.issues[0].rule_id == "SRC-VERIFY-NOT-FOUND"
+    assert result.issues[0].comparison_method == "NO_FIELD_SPECIFIC_EVIDENCE"
 
 
 def test_source_url_reports_website_blocked_status(monkeypatch):
@@ -1332,7 +1335,7 @@ def test_source_url_reports_website_blocked_status(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             "https://example.com/lot/10": {"text": None, "error": "HTTP 403", "error_type": "WEBSITE_BLOCKED"}
         },
     )
@@ -1494,7 +1497,7 @@ def test_source_url_verifies_bonhams_artwork_semantic_fields(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {"text": fields["search_text"], "fields": fields, "error": None}
         },
     )
@@ -1573,7 +1576,7 @@ def test_source_url_bonhams_artist_ignores_follow_recommendation(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {"text": fields["search_text"], "fields": fields, "error": None}
         },
     )
@@ -1657,7 +1660,7 @@ def test_source_url_allows_material_supported_by_page_text(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {"text": fields["search_text"], "fields": fields, "error": None}
         },
     )
@@ -1732,7 +1735,7 @@ def test_source_url_avoids_bonhams_parser_artifact_mismatches(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {"text": fields["search_text"], "fields": fields, "error": None}
         },
     )
@@ -1793,7 +1796,7 @@ def test_source_url_does_not_use_unrelated_signed_keyword(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {"text": fields["search_text"], "fields": fields, "error": None}
         },
     )
@@ -1849,7 +1852,7 @@ def test_source_url_accepts_dimension_value_from_any_dimension_row(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {"text": fields["search_text"], "fields": fields, "error": None}
         },
     )
@@ -1920,7 +1923,7 @@ def test_source_url_description_excludes_artist_heading(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {"text": fields["search_text"], "fields": fields, "error": None}
         },
     )
@@ -1995,7 +1998,7 @@ def test_source_url_extracts_bonhams_footnotes_provenance(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {"text": fields["search_text"], "fields": fields, "error": None}
         },
     )
@@ -2063,7 +2066,7 @@ def test_source_url_allows_supported_title_edition_and_item_count(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {"text": fields["search_text"], "fields": fields, "error": None}
         },
     )
@@ -2118,7 +2121,7 @@ def test_source_url_allows_supported_catalogue_reference(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {"text": fields["search_text"], "fields": fields, "error": None}
         },
     )
@@ -2170,7 +2173,7 @@ def test_source_url_flags_genuine_spelling_difference(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {"text": fields["search_text"], "fields": fields, "error": None}
         },
     )
@@ -2216,7 +2219,7 @@ def test_source_url_allows_actual_value_present_on_page_when_mapping_differs(mon
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {
                 "text": "Lot 1\nSale location: London\nPreview and collection: New York",
                 "fields": {
@@ -2270,7 +2273,7 @@ def test_source_url_allows_iso_sale_date_when_display_date_is_on_page(monkeypatc
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {
                 "text": "KOHEI NAWA (B.1975)\nPixCell [Shoe#5(L)]\nClosed: 12 Nov 2024",
                 "fields": {
@@ -2323,7 +2326,7 @@ def test_source_url_allows_month_name_sale_date_without_space_after_comma(monkey
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {
                 "text": "Online Auction\nClosed: June 9,2004",
                 "fields": {"search_text": "Online Auction\nClosed: June 9,2004"},
@@ -2374,7 +2377,7 @@ def test_source_url_allows_christies_sale_range_end_date(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {
                 "text": "ONLINE AUCTION 21244\n5–12 NOV 2024 | Online\n20TH/21ST CENTURY ONLINE SALE\nLOT 34",
                 "fields": {
@@ -2430,7 +2433,7 @@ def test_source_url_allows_christies_estimate_and_realised_price_text(monkeypatc
     page_text = "Price Realised\nHKD 44,100\nEstimate\nHKD 80,000 - HKD 160,000"
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {
                 "text": page_text,
                 "fields": {"search_text": page_text},
@@ -2484,7 +2487,7 @@ def test_source_url_skips_derived_usd_values_when_source_shows_non_usd_currency(
     page_text = "Price Realised\nHKD 44,100\nEstimate\nHKD 80,000 - HKD 160,000"
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {
                 "text": page_text,
                 "fields": {
@@ -2541,7 +2544,7 @@ def test_source_url_allows_lot_number_from_page_or_url(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {
                 "text": "KOHEI NAWA (B.1975)\nPixCell [Shoe#5(L)]",
                 "fields": {
@@ -2594,7 +2597,7 @@ def test_source_url_allows_lot_number_from_page_heading(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {
                 "text": "20TH/21ST CENTURY ONLINE SALE\nLOT 34\nKOHEI NAWA (B.1975)",
                 "fields": {"search_text": "20TH/21ST CENTURY ONLINE SALE\nLOT 34\nKOHEI NAWA (B.1975)"},
@@ -2645,7 +2648,7 @@ def test_source_url_flags_contradictory_sale_date(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {
                 "text": "Sale Date: 15 November 2024",
                 "fields": {"sale_date": "15 November 2024", "search_text": "Sale Date: 15 November 2024"},
@@ -2698,7 +2701,7 @@ def test_source_url_does_not_treat_provenance_date_as_sale_date(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {
                 "text": "Provenance\nAcquired on 12 November 2024 from a private collection.",
                 "fields": {"search_text": "Provenance\nAcquired on 12 November 2024 from a private collection."},
@@ -2714,11 +2717,15 @@ def test_source_url_does_not_treat_provenance_date_as_sale_date(monkeypatch):
         "run-1",
     )
 
+    # Binary PASS/FAIL report policy: a field the page gives no evidence for is a FAIL
+    # (SRC-VERIFY-NOT-FOUND), not a contradiction (SRC-VERIFY-MISMATCH) and not a PASS.
     assert len(result.issues) == 1
-    assert result.issues[0].status == "NOT_VERIFIABLE"
+    assert result.issues[0].status == "FAIL"
+    assert result.issues[0].rule_id == "SRC-VERIFY-NOT-FOUND"
+    assert result.issues[0].comparison_method == "NO_FIELD_SPECIFIC_EVIDENCE"
 
 
-def test_source_url_reports_not_verifiable_when_sale_date_absent(monkeypatch):
+def test_source_url_reports_not_found_when_sale_date_absent(monkeypatch):
     lot_url = "https://example.com/lot/34"
 
     class FakeCursor:
@@ -2750,7 +2757,7 @@ def test_source_url_reports_not_verifiable_when_sale_date_absent(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {
                 "text": "KOHEI NAWA (B.1975)\nPixCell [Shoe#5(L)]",
                 "fields": {"search_text": "KOHEI NAWA (B.1975)\nPixCell [Shoe#5(L)]"},
@@ -2766,8 +2773,12 @@ def test_source_url_reports_not_verifiable_when_sale_date_absent(monkeypatch):
         "run-1",
     )
 
+    # Binary PASS/FAIL report policy: a field the page gives no evidence for is a FAIL
+    # (SRC-VERIFY-NOT-FOUND), not a contradiction (SRC-VERIFY-MISMATCH) and not a PASS.
     assert len(result.issues) == 1
-    assert result.issues[0].status == "NOT_VERIFIABLE"
+    assert result.issues[0].status == "FAIL"
+    assert result.issues[0].rule_id == "SRC-VERIFY-NOT-FOUND"
+    assert result.issues[0].comparison_method == "NO_FIELD_SPECIFIC_EVIDENCE"
 
 
 def test_source_url_does_not_treat_unrelated_number_as_lot_number(monkeypatch):
@@ -2802,7 +2813,7 @@ def test_source_url_does_not_treat_unrelated_number_as_lot_number(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {
                 "text": "Dimensions: 34 x 20 x 12 cm\nCatalogue reference 34",
                 "fields": {"search_text": "Dimensions: 34 x 20 x 12 cm\nCatalogue reference 34"},
@@ -2818,11 +2829,15 @@ def test_source_url_does_not_treat_unrelated_number_as_lot_number(monkeypatch):
         "run-1",
     )
 
+    # Binary PASS/FAIL report policy: a field the page gives no evidence for is a FAIL
+    # (SRC-VERIFY-NOT-FOUND), not a contradiction (SRC-VERIFY-MISMATCH) and not a PASS.
     assert len(result.issues) == 1
-    assert result.issues[0].status == "NOT_VERIFIABLE"
+    assert result.issues[0].status == "FAIL"
+    assert result.issues[0].rule_id == "SRC-VERIFY-NOT-FOUND"
+    assert result.issues[0].comparison_method == "NO_FIELD_SPECIFIC_EVIDENCE"
 
 
-def test_source_url_not_verifiable_is_info(monkeypatch):
+def test_source_url_missing_field_evidence_fails_at_mismatch_severity(monkeypatch):
     class FakeCursor:
         def __enter__(self):
             return self
@@ -2852,7 +2867,7 @@ def test_source_url_not_verifiable_is_info(monkeypatch):
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             "https://example.com/lot/1": {
                 "text": "Lot 1\nUntitled\nEtching on paper.",
                 "fields": {"search_text": "Lot 1\nUntitled\nEtching on paper."},
@@ -2868,10 +2883,14 @@ def test_source_url_not_verifiable_is_info(monkeypatch):
         "run-1",
     )
 
+    # Binary PASS/FAIL report policy: a field the page gives no evidence for is a FAIL
+    # (SRC-VERIFY-NOT-FOUND), not a contradiction (SRC-VERIFY-MISMATCH) and not a PASS.
     assert len(result.issues) == 1
-    assert result.issues[0].status == "NOT_VERIFIABLE"
-    assert result.issues[0].severity == "INFO"
+    assert result.issues[0].status == "FAIL"
+    assert result.issues[0].rule_id == "SRC-VERIFY-NOT-FOUND"
     assert result.issues[0].comparison_method == "NO_FIELD_SPECIFIC_EVIDENCE"
+    # The not-verifiable INFO severity no longer applies: it is reported at mismatch severity.
+    assert result.issues[0].severity == "ERROR"
 
 
 def test_source_url_allows_missing_string_value_when_source_has_evidence(monkeypatch):
@@ -2906,7 +2925,7 @@ def test_source_url_allows_missing_string_value_when_source_has_evidence(monkeyp
     )
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {
                 "text": "Lot 1\nUntitled\nsheet 10 x 12in",
                 "fields": {"unit": "in", "search_text": "Lot 1\nUntitled\nsheet 10 x 12in"},
@@ -2978,7 +2997,7 @@ def test_file_qa_uses_input_records_for_source_verification(tmp_path: Path, monk
     fields = _extract_source_fields(page_html, lot_url)
     monkeypatch.setattr(
         "src.validators.source_url._fetch_pages_parallel",
-        lambda urls, max_workers, timeout_seconds: {
+        lambda urls, max_workers, timeout_seconds, **kwargs: {
             lot_url: {"text": fields["search_text"], "fields": fields, "error": None}
         },
     )
