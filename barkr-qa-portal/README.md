@@ -124,6 +124,8 @@ When Angular CLI is available on PATH, `ng serve` works directly from `frontend/
 | `PORTAL_PORT` | `8080` | HTTP port |
 | `PORTAL_TIMEOUT_SECONDS` | `3600` | Maximum duration for a run |
 | `PORTAL_MAX_UPLOAD_MB` | `1024` | JSON file and multipart request limit in MB; also advertised to Angular |
+| `PORTAL_MANAGED_CONFIG` | `false` | Hosted mode: the database connection comes from `DB_*` environment variables and is shown read-only; saving, Cloud SQL discovery and mapping replacement are refused (409) |
+| `DB_PASSWORD_FILE` | unset | Container only: the entrypoint reads the password from this file and exports `DB_PASSWORD` |
 
 Uploads and existing source files support up to 1 GB (1,024 MB), including the current 574 MB Artwork batch. Multipart uploads are staged to disk. Changing QA modes preserves the uploaded file; Database QA hides it and does not send it, and switching back restores it. Existing `input/` and `check/` selections are remembered separately. Restart Spring Boot after changing the upload limit; Angular reads the limit from the health API.
 

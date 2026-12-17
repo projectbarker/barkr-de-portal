@@ -203,3 +203,53 @@ def reset_adc_fallback(monkeypatch):
     monkeypatch.setattr(settings, "_adc_token", None)
 
 
+
+
+@pytest.fixture
+def hosted(monkeypatch):
+    values = {"PORTAL_MANAGED_CONFIG": "true", "DB_HOST": "cloud-sql-proxy", "DB_PORT": "5432", "DB_NAME": "hosted-db",
+              "DB_USER": "hosted-user", "DB_PASSWORD": "hosted-secret", "CLOUD_SQL_CONNECTION_NAME": "example:us-central1:pg"}
+    for key, value in values.items():
+        monkeypatch.setenv(key, value)
+    return values
+
+
+def test_hosted_read_comes_from_the_deployment_without_the_password(workspace, hosted):
+    value = settings.public_settings(workspace)
+    assert value["managed"] is True
+    assert (value["host"], value["port"], value["database"], value["user"]) == ("cloud-sql-proxy", 5432, "hosted-db", "hosted-user")
+    assert value["passwordSet"] and value["instance"] == "example:us-central1:pg" and value["provider"] == "manual"
+    assert "hosted-secret" not in json.dumps(value) and "old-db" not in json.dumps(value)
+
+
+def test_hosted_save_and_cloud_discovery_are_refused_and_leave_env_untouched(workspace, hosted, monkeypatch):
+    original = (workspace / ".env").read_bytes()
+    monkeypatch.setattr(settings, "gcloud", lambda args: pytest.fail("hosted portals must not call gcloud"))
+    for call in (lambda: settings.save_settings(workspace, request(workspace, database="other")), lambda: settings.catalog("p", "i")):
+        with pytest.raises(settings.SettingsError) as error:
+            call()
+        assert error.value.code == "managed"
+    assert (workspace / ".env").read_bytes() == original
+
+
+def test_hosted_connection_test_uses_the_deployment_values_not_the_request(workspace, hosted, monkeypatch):
+    import psycopg2
+    seen = {}
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def execute(self, query): pass
+        def fetchone(self): return ("hosted-db", "hosted-user")
+    class Connection:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def set_session(self, **kwargs): seen["session"] = kwargs
+        def cursor(self): return Cursor()
+    def connect(**kwargs):
+        seen.update(kwargs)
+        return Connection()
+    monkeypatch.setattr(psycopg2, "connect", connect)
+    result = settings.test_connection(workspace, {"host": "attacker.example", "port": 1, "database": "x", "user": "y", "password": "z"})
+    assert result["connected"]
+    assert (seen["host"], seen["port"], seen["dbname"], seen["user"], seen["password"]) == ("cloud-sql-proxy", 5432, "hosted-db", "hosted-user", "hosted-secret")
+    assert seen["session"] == {"readonly": True, "autocommit": True}

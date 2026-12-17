@@ -62,4 +62,17 @@ class DatabaseConfigurationServiceTest {
         assertEquals(HttpStatus.CONFLICT, error.getStatusCode());
         assertTrue(Files.readString(workspace.resolve(".env")).contains("NEW_SETTING=preserve"));
     }
+
+    @Test void hostedPortalsRefuseSavingAndCloudDiscoveryWithoutTouchingTheEnvironment() throws Exception {
+        environment(); String original = Files.readString(workspace.resolve(".env"));
+        QaService qa = qa(false); when(qa.managedConfig()).thenReturn(true);
+        DatabaseConfigurationService settings = new DatabaseConfigurationService(qa, json);
+        ResponseStatusException save = assertThrows(ResponseStatusException.class, () -> settings.save(json.createObjectNode().put("provider", "manual")));
+        ResponseStatusException catalog = assertThrows(ResponseStatusException.class, () -> settings.catalog("project", "instance"));
+        for (ResponseStatusException error : new ResponseStatusException[] {save, catalog}) {
+            assertEquals(HttpStatus.CONFLICT, error.getStatusCode()); assertTrue(error.getReason().contains("managed by the deployment"));
+        }
+        verify(qa, never()).pythonCommand();
+        assertEquals(original, Files.readString(workspace.resolve(".env")));
+    }
 }

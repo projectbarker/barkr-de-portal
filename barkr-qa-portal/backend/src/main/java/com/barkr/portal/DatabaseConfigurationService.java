@@ -23,17 +23,26 @@ public class DatabaseConfigurationService {
     public ObjectNode read() throws IOException { return invoke("read", json.createObjectNode()); }
 
     public ObjectNode catalog(String project, String instance) throws IOException {
+        requireEditable();
         return invoke("catalog", json.createObjectNode().put("project", project).put("instance", instance));
     }
 
     public ObjectNode test(JsonNode request) throws IOException { return invoke("test", request); }
 
     public ObjectNode save(JsonNode request) throws IOException {
+        requireEditable();
         synchronized (qa) {
             if (!qa.health().path("activeRun").isNull()) throw new ResponseStatusException(HttpStatus.CONFLICT, "Wait for the active pipeline to finish before changing database settings.");
             return invoke("save", request);
         }
     }
+
+    /** Hosted portals take the connection from the deployment; database_settings.py refuses too, as a second check. */
+    private void requireEditable() {
+        if (qa.managedConfig()) throw new ResponseStatusException(HttpStatus.CONFLICT, MANAGED);
+    }
+
+    static final String MANAGED = "Database settings are managed by the deployment. Change them in the production environment and redeploy.";
 
     private ObjectNode invoke(String operation, JsonNode request) throws IOException {
         if (request == null || !request.isObject() || json.writeValueAsBytes(request).length > 16384)
@@ -56,7 +65,7 @@ public class DatabaseConfigurationService {
             if (response == null || !response.path("ok").asBoolean()) {
                 String code = response == null ? "unavailable" : response.path("code").asText();
                 HttpStatus status = switch (code) {
-                    case "conflict" -> HttpStatus.CONFLICT;
+                    case "conflict", "managed" -> HttpStatus.CONFLICT;
                     case "invalid", "connection_failed" -> HttpStatus.BAD_REQUEST;
                     default -> HttpStatus.SERVICE_UNAVAILABLE;
                 };

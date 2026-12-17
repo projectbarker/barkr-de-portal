@@ -46,6 +46,7 @@ public class MappingService {
     }
 
     public ObjectNode replace(String name, String version, MultipartFile upload) throws IOException {
+        if (qa.managedConfig()) throw error(HttpStatus.CONFLICT, "Mappings are managed by the deployment. Change the file in git and deploy it.");
         synchronized (qa) {
             if (!qa.health().path("activeRun").isNull()) throw error(HttpStatus.CONFLICT, "Wait for the active pipeline to finish before replacing mappings.");
             Path path = target(name);

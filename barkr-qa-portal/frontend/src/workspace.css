@@ -643,6 +643,10 @@ input[type=search]:focus, input[type=search]:focus-visible { outline: none; box-
 .settings-notice { display: flex; align-items: center; gap: 8px; color: #187655; border-color: #d7e9df; background: #f3faf6; }
 .settings-notice ui-icon { width: 16px; height: 16px; }
 .database-actions { display: flex; justify-content: flex-end; align-items: center; gap: 12px; padding: 24px; }
+.managed-settings { padding-top: 22px; }
+.managed-values { padding: 0 24px; margin: 0; }
+.managed-values dt { color: #555; }
+.managed-values dd { margin: 6px 0 0; color: #333; font-size: .875rem; overflow-wrap: anywhere; }
 .validation-settings { margin-bottom: 24px; }
 .mapping.mapping-card { flex-direction: column; align-items: stretch; padding: 17px 18px; }
 .mapping-file { display: flex; align-items: center; gap: 12px; min-width: 0; }

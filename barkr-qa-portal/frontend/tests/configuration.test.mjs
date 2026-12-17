@@ -127,3 +127,24 @@ test('active pipelines prevent a mapping upload and server conflicts preserve th
   portal.active.set(undefined); await page.replaceMapping(mapping,{target:input});
   assert.match(page.mappingError(), /Refresh the mappings/); assert.equal(page.config().mappings[0].sha256,'original');
 });
+
+test('a hosted portal shows the deployment connection read-only, skips Cloud SQL discovery and never saves', async () => {
+  const hosted = () => ({provider: 'manual', host: 'cloud-sql-proxy', port: 5432, database: 'hosted-db', user: 'hosted-user', passwordSet: true, project: '', instance: 'example:us-central1:pg', version: 'managed', managed: true});
+  const {page, requests} = await setup(url => url === '/configuration/database' ? hosted() : undefined);
+  assert.equal(requests.some(request => request.url.startsWith('/configuration/cloud-sql')), false);
+  assert.equal(page.valid(), true);
+  await page.saveDatabase();
+  assert.equal(requests.some(request => request.options?.method === 'PUT'), false);
+  await page.testDatabase();
+  assert.ok(requests.some(request => request.url === '/configuration/database/test'));
+  assert.equal(page.notice(), 'Connection verified.');
+});
+
+test('a hosted portal never uploads a mapping replacement', async () => {
+  const mapping = {name: 'card.json', bytes: 15, sha256: 'old-hash'};
+  const {page, requests} = await setup(url => url === '/configuration' ? {rules: {global_rules: {}}, mappings: [mapping], managed: true} : undefined);
+  const input = {files: [new File(['{"asset_type":"Card"}'], 'card.json')], value: 'chosen'};
+  await page.replaceMapping(mapping, {target: input});
+  assert.equal(requests.some(request => request.url.includes('/mappings/')), false);
+  assert.equal(input.value, '');
+});
