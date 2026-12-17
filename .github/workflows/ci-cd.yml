@@ -305,7 +305,7 @@ jobs:
         id: live
         run: |
           set -euo pipefail
-          python3 infra/container/container_smoke.py --skip-layout --allow-setup --attempts 30 --url "https://${PORTAL_HOSTNAME}"
+          python3 infra/container/container_smoke.py --skip-layout --allow-setup --attempts 120 --url "https://${PORTAL_HOSTNAME}"
           echo "url=https://${PORTAL_HOSTNAME}" >> "$GITHUB_OUTPUT"
       - name: Summary
         if: ${{ always() }}

@@ -11,7 +11,11 @@
 # deploy.sh runs these on every release, so this file (not the VM's history) is
 # how the host is configured: a rebuilt VM is back after one deploy. Nothing the
 # app keeps lives on this disk; it is all in the bucket mounted at $MOUNT.
-set -euo pipefail
+set -eEuo pipefail
+# Name the failing command instead of exiting silently under set -e. Exit code 10
+# ("remount needed", see below) is a normal result, not an error.
+# shellcheck disable=SC2154 # cmd and line are assigned at the start of the trap itself
+trap 'rc=$? cmd=$BASH_COMMAND line=$LINENO; if ((rc != 10)); then printf "[provision] ERROR: line %s: %s\n" "$line" "$cmd" >&2; fi' ERR
 
 APP=/opt/de-portal
 MOUNT=/mnt/gcs/de-portal
@@ -66,8 +70,13 @@ packages() {
   systemctl enable --now docker >/dev/null
 }
 
+# The files don't exist on a fresh VM, so read only those that do (with pipefail, a
+# failing cat would end the script).
 mount_fingerprint() {
-  cat "$APP/gcsfuse.yaml" "$APP/bucket.env" /etc/systemd/system/de-portal-gcsfuse.service 2>/dev/null | sha256sum
+  local file
+  for file in "$APP/gcsfuse.yaml" "$APP/bucket.env" /etc/systemd/system/de-portal-gcsfuse.service; do
+    if [[ -f "$file" ]]; then cat "$file"; fi
+  done | sha256sum
 }
 
 wait_for_mount() {
