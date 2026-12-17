@@ -10,8 +10,8 @@
 file-system:
   uid: 10001        # the portal container's user
   gid: 10001
-  file-mode: 640
-  dir-mode: 750
+  # file-mode and dir-mode are passed as flags in de-portal-gcsfuse.service: the
+  # flags are octal, but in this file 640 is read as the decimal number 640.
   # Files being written are staged here (VM disk) when they can't stream.
   temp-dir: /var/lib/de-portal/gcsfuse-tmp
 
