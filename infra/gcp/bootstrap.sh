@@ -4,7 +4,8 @@
 # billable resources (a VM, a static IP, a bucket) and IAM bindings in two
 # projects. Re-running it is safe; existing resources are left as they are.
 #
-#   infra/gcp/bootstrap.sh --dry-run   print every command, change nothing
+#   infra/gcp/bootstrap.sh --dry-run   check what exists (read-only) and print what a real
+#                                      run would change; change nothing
 #   infra/gcp/bootstrap.sh             create what is missing
 #
 # Part A runs in barkr-de-portal (hosts the VM, images, secret, WIF).
@@ -58,21 +59,28 @@ run() {
   printf '+ %s\n' "$*" >&2
   if ! $DRY_RUN; then "$@"; fi
 }
-# True when the resource exists. In a dry run nothing is checked, so every
-# create command is printed.
+# True when the resource exists. A describe is read-only, so dry runs check too
+# and print only what a real run would create.
 exists() {
-  if $DRY_RUN; then return 1; fi
-  "$@" >/dev/null 2>&1
+  local arg previous="" name=""
+  for arg in "$@"; do
+    if [[ "$previous" == describe ]]; then name="$arg"; fi
+    previous="$arg"
+  done
+  if "$@" >/dev/null 2>&1; then
+    printf '  (exists, kept) %s\n' "$name" >&2
+    return 0
+  fi
+  return 1
 }
+FOLLOW_UPS=()
 bind_quietly() { run "$@" --condition=None >/dev/null; }
 
 # ---------------------------------------------------------------- Part A ----
+if $DRY_RUN; then echo "DRY RUN: nothing is changed. Lines starting with + are what a real run would do."; fi
+echo "Account: $(gcloud config get-value account 2>/dev/null)"
 section "Part A: $PROJECT"
-if ! $DRY_RUN; then
-  PROJECT_NUMBER="$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')"
-else
-  PROJECT_NUMBER="PROJECT_NUMBER"
-fi
+PROJECT_NUMBER="$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')"
 
 section "APIs"
 run gcloud services enable --project="$PROJECT" \
@@ -237,16 +245,22 @@ for role in roles/storage.objectUser roles/storage.bucketViewer; do
 done
 
 section "Cloud SQL $DATA_PROJECT:$REGION:$SQL_INSTANCE: client access for the VM, this instance only"
-run gcloud projects add-iam-policy-binding "$DATA_PROJECT" --member="serviceAccount:$VM_SA" \
-  --role=roles/cloudsql.client \
-  --condition="expression=resource.type == 'sqladmin.googleapis.com/Instance' && resource.name == 'projects/${DATA_PROJECT}/instances/${SQL_INSTANCE}',title=de-portal-sql-${SQL_INSTANCE},description=DE portal VM: only the ${SQL_INSTANCE} instance" \
-  >/dev/null
+SQL_CONDITION="expression=resource.type == 'sqladmin.googleapis.com/Instance' && resource.name == 'projects/${DATA_PROJECT}/instances/${SQL_INSTANCE}',title=de-portal-sql-${SQL_INSTANCE},description=DE portal VM: only the ${SQL_INSTANCE} instance"
+# Needs Project IAM Admin (or Owner) on the data project. Without it, carry on
+# and say who has to run the one command.
+if ! run gcloud projects add-iam-policy-binding "$DATA_PROJECT" --member="serviceAccount:$VM_SA" \
+    --role=roles/cloudsql.client --condition="$SQL_CONDITION" >/dev/null; then
+  echo "    !! Could not grant Cloud SQL access (needs Project IAM Admin on $DATA_PROJECT)." >&2
+  FOLLOW_UPS+=("Someone with Project IAM Admin on $DATA_PROJECT runs:
+   gcloud projects add-iam-policy-binding $DATA_PROJECT --member=serviceAccount:$VM_SA --role=roles/cloudsql.client --condition=\"$SQL_CONDITION\"")
+fi
 
 # ---------------------------------------------------------------- Part C ----
-if ! $DRY_RUN; then
-  IP="$(gcloud compute addresses describe "$ADDRESS" --region="$REGION" --project="$PROJECT" --format='value(address)')"
-else
-  IP="STATIC_IP"
+IP="$(gcloud compute addresses describe "$ADDRESS" --region="$REGION" --project="$PROJECT" --format='value(address)' 2>/dev/null || true)"
+IP="${IP:-<the static IP, created by a real run>}"
+if ((${#FOLLOW_UPS[@]})); then
+  printf '\n==> Not finished; still needed:\n'
+  printf '   %s\n' "${FOLLOW_UPS[@]}"
 fi
 cat <<EOF
 
