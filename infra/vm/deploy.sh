@@ -16,7 +16,10 @@
 # reports runActive=false (WAIT_FOR_IDLE_MINUTES, default 70) and changes
 # nothing if the run is still going. If the new release doesn't become
 # healthy, the previous release is started again.
-set -euo pipefail
+set -eEuo pipefail
+# Name the failing command instead of exiting silently under set -e.
+# shellcheck disable=SC2154 # cmd and line are assigned at the start of the trap itself
+trap 'rc=$? cmd=$BASH_COMMAND line=$LINENO; if ((rc != 0)); then printf "[deploy] ERROR: line %s: %s\n" "$line" "$cmd" >&2; fi' ERR
 
 APP=/opt/de-portal
 RELEASE="$APP/release.env"
