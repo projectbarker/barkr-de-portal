@@ -73,6 +73,17 @@ class QaServiceTest {
         }
     }
 
+    @Test void healthTellsTheDeployWhetherARunIsActiveAndConfigurationReportsHostedMode() throws Exception {
+        try (var close = new ServiceCloser(service())) {
+            QaService qa = close.value;
+            assertFalse(qa.health().path("runActive").asBoolean(true));
+            assertFalse(qa.configuration().path("managed").asBoolean(true));
+            qa.setManagedConfig(true);
+            assertTrue(qa.configuration().path("managed").asBoolean());
+            assertFalse(qa.configuration().toString().contains(".env"));
+        }
+    }
+
     @Test void jsonRunsIncludeSotThenPushThenDatabaseQaAndReports() throws Exception {
         try (var close = new ServiceCloser(service())) {
             MockMultipartFile upload = new MockMultipartFile("file", "watch.json", "application/json", "[]".getBytes());

@@ -1,0 +1,18 @@
+# Mounts the portal's Cloud Storage bucket at /mnt/gcs/de-portal.
+# Installed by provision.sh; RUNTIME_BUCKET comes from /opt/de-portal/bucket.env.
+[Unit]
+Description=Cloud Storage FUSE mount for the DE portal
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/opt/de-portal/bucket.env
+# allow_other lets the portal container (uid 10001) use a mount made by root.
+ExecStart=/usr/bin/gcsfuse --foreground -o allow_other --config-file=/opt/de-portal/gcsfuse.yaml ${RUNTIME_BUCKET} /mnt/gcs/de-portal
+ExecStop=-/bin/umount /mnt/gcs/de-portal
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

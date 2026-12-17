@@ -1,0 +1,62 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -m pytest:*)",
+      "Bash(pytest:*)",
+      "Bash(npm test:*)",
+      "Bash(npm ci:*)",
+      "Bash(npm run build:*)",
+      "Bash(./mvnw test:*)",
+      "Bash(./mvnw verify:*)",
+      "Bash(bash mvnw test:*)",
+      "Bash(bash mvnw verify:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git show:*)",
+      "Bash(gh run list:*)",
+      "Bash(gh run view:*)",
+      "Bash(gh pr view:*)",
+      "Bash(gh pr checks:*)",
+      "Bash(shellcheck:*)",
+      "Bash(actionlint:*)",
+      "Bash(bash infra/gcp/bootstrap.sh --dry-run)",
+      "Bash(gcloud compute instances describe:*)",
+      "Bash(gcloud compute instances list:*)",
+      "Bash(gcloud logging read:*)",
+      "Bash(gcloud artifacts docker images list:*)"
+    ],
+    "ask": [
+      "Bash(python barkr-database-qa/scripts/delete_asset_data.py:*)",
+      "Bash(python scripts/delete_asset_data.py:*)",
+      "Bash(python barkr-database-qa/scripts/truncate_public_data.py:*)",
+      "Bash(python scripts/truncate_public_data.py:*)",
+      "Bash(python pushing_data_to_db/general_loader_script.py:*)",
+      "Bash(bash infra/gcp/bootstrap.sh)",
+      "Bash(infra/gcp/bootstrap.sh)",
+      "Bash(gcloud compute ssh:*)",
+      "Bash(gcloud compute scp:*)",
+      "Bash(gcloud compute instances stop:*)",
+      "Bash(gcloud compute instances start:*)",
+      "Bash(gcloud compute instances delete:*)",
+      "Bash(gcloud compute instances set-machine-type:*)",
+      "Bash(gcloud sql:*)",
+      "Bash(gcloud storage rm:*)",
+      "Bash(git push:*)"
+    ],
+    "deny": [
+      "Read(./.env)",
+      "Read(./**/.env)",
+      "Read(./**/.env.local)",
+      "Read(./**/*.pem)",
+      "Read(./**/*.key)",
+      "Read(./**/*credentials*.json)",
+      "Read(./**/*service-account*.json)",
+      "Read(./**/*service_account*.json)",
+      "Read(./**/gha-creds-*.json)",
+      "Bash(gcloud secrets versions access:*)",
+      "Bash(cat .env:*)",
+      "Bash(cat ./.env:*)"
+    ]
+  }
+}

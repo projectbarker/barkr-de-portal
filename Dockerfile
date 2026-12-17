@@ -25,7 +25,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 portal
 WORKDIR /app
-COPY deploy/requirements-runtime.txt /tmp/requirements-runtime.txt
+COPY infra/container/requirements-runtime.txt /tmp/requirements-runtime.txt
 RUN python -m pip install --no-cache-dir -r /tmp/requirements-runtime.txt
 COPY --from=backend /build/barkr-qa-portal/backend/target/qa-portal-1.0.0.jar /app/portal.jar
 COPY --chown=10001:10001 barkr-qa-portal/bridge/ /app/barkr-qa-portal/bridge/
@@ -38,7 +38,8 @@ COPY --chown=10001:10001 sot_checker/loader/ /app/sot_checker/loader/
 COPY --chown=10001:10001 sot_checker/SOT_Guidelines/ /app/sot_checker/SOT_Guidelines/
 COPY --chown=10001:10001 pushing_data_to_db/*.py /app/pushing_data_to_db/
 COPY --chown=10001:10001 pushing_data_to_db/loader/ /app/pushing_data_to_db/loader/
-COPY deploy/container_smoke.py /app/container_smoke.py
+COPY infra/container/container_smoke.py /app/container_smoke.py
+COPY --chmod=0755 infra/container/entrypoint.sh /app/entrypoint.sh
 RUN mkdir -p /app/runtime /app/barkr-database-qa/input /app/barkr-database-qa/check \
         /app/barkr-database-qa/reports /app/barkr-database-qa/logs /app/barkr-database-qa/notifications \
     && chown 10001:10001 /app /app/runtime \
@@ -54,4 +55,4 @@ ENV BARKR_PROJECT_DIR=/app/barkr-database-qa \
 USER 10001:10001
 RUN python /app/container_smoke.py --layout-only
 EXPOSE 8080
-ENTRYPOINT ["java", "-jar", "/app/portal.jar"]
+ENTRYPOINT ["/app/entrypoint.sh"]

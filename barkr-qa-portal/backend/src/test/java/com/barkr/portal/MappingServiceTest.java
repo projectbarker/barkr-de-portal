@@ -112,4 +112,14 @@ class MappingServiceTest {
 
     private static byte[] bytes(String value) { return value.getBytes(StandardCharsets.UTF_8); }
     private static MockMultipartFile upload(byte[] content) { return new MockMultipartFile("file", "updated.json", "application/json", content); }
+
+    @Test void hostedPortalsKeepDownloadsButRefuseReplacements() throws Exception {
+        when(qa.managedConfig()).thenReturn(true);
+        assertArrayEquals(original, service.download("card.json"));
+        byte[] replacement = bytes("{\"asset_type\":\"Card\",\"features\":{}}\n");
+        ResponseStatusException error = assertThrows(ResponseStatusException.class, () -> service.replace("card.json", MappingService.hash(original), upload(replacement)));
+        assertEquals(HttpStatus.CONFLICT, error.getStatusCode());
+        assertArrayEquals(original, Files.readAllBytes(directory.resolve("card.json")));
+        assertFalse(Files.exists(runtime.resolve("configuration-backups")));
+    }
 }

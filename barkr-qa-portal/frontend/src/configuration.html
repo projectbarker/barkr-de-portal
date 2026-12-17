@@ -4,7 +4,22 @@
 <section class="panel database-settings">
   <div class="panel-heading"><h2>Database connection</h2><span class="pill">PostgreSQL</span></div>
   @if (databaseLoading() && !settings()) {<div class="empty"><span class="spinner"></span></div>}
-  @if (settings()) {
+  @if (settings()?.managed) {
+    @let s = settings()!;
+    <div class="managed-settings">
+      <p class="settings-hint">Managed by the deployment. This connection comes from the production environment and Secret Manager; change it there and redeploy.</p>
+      <dl class="database-grid managed-values">
+        <div><dt>Cloud SQL instance</dt><dd>{{s.instance || 'Not set'}}</dd></div>
+        <div><dt>Database</dt><dd>{{s.database || 'Not set'}}</dd></div>
+        <div><dt>User</dt><dd>{{s.user || 'Not set'}}</dd></div>
+        <div><dt>Host or proxy address</dt><dd>{{s.host}}:{{s.port}}</dd></div>
+        <div><dt>Password</dt><dd>{{s.passwordSet ? 'Set (hidden)' : 'Not set'}}</dd></div>
+      </dl>
+      @if (databaseError()) {<div class="settings-error" role="alert">{{databaseError()}}</div>}
+      @if (notice()) {<div class="settings-notice" role="status"><ui-icon name="check"/>{{notice()}}</div>}
+      <div class="database-actions"><button type="button" class="button secondary" [disabled]="!!busy()" (click)="testDatabase()">{{busy() === 'test' ? 'Testing…' : 'Test connection'}}</button></div>
+    </div>
+  } @else if (settings()) {
     <form (ngSubmit)="saveDatabase()" autocomplete="off">
       <fieldset [disabled]="!!busy()" class="database-fields">
         <div class="connection-tabs" aria-label="Connection type">
@@ -48,12 +63,13 @@
           <div class="mapping-file"><ui-icon name="code"/><span><strong>{{mapping.name}}</strong><small>{{p.size(mapping.bytes)}}</small></span>
           <div class="mapping-actions">
             <a class="icon-button" [href]="mappingDownload(mapping)" [attr.aria-label]="'Download ' + mapping.name" title="Download"><ui-icon name="download"/></a>
-            @if (p.isAdmin()) {<input #mappingUpload type="file" hidden accept=".json,application/json" [attr.aria-label]="'Replacement JSON for ' + mapping.name" (change)="replaceMapping(mapping, $event)" [disabled]="!!mappingBusy() || !!p.active()"/>
+            @if (p.isAdmin() && !c.managed) {<input #mappingUpload type="file" hidden accept=".json,application/json" [attr.aria-label]="'Replacement JSON for ' + mapping.name" (change)="replaceMapping(mapping, $event)" [disabled]="!!mappingBusy() || !!p.active()"/>
             <button type="button" class="icon-button" [attr.aria-label]="(mappingBusy() === mapping.name ? 'Replacing ' : 'Replace ') + mapping.name" [title]="mappingBusy() === mapping.name ? 'Replacing…' : 'Replace'" [attr.aria-busy]="mappingBusy() === mapping.name" [disabled]="!!mappingBusy() || !!p.active()" (click)="mappingUpload.click()">@if (mappingBusy() === mapping.name) {<span class="spinner" aria-hidden="true"></span>} @else {<ui-icon name="upload"/>}</button>}
           </div></div>
         </article>
       } @empty {<p class="subtext">No mapping files were found.</p>}
     </div>
-    @if (p.active()) {<p class="settings-hint">Mappings can be replaced when the active pipeline finishes.</p>}
+    @if (c.managed) {<p class="settings-hint">On the hosted portal, mapping files change through a pull request and deploy. Download still works.</p>}
+    @else if (p.active()) {<p class="settings-hint">Mappings can be replaced when the active pipeline finishes.</p>}
   </section>
 }

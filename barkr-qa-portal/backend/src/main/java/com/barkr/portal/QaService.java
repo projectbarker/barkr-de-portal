@@ -44,6 +44,8 @@ public class QaService {
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
     private Process process;
     private String activeId;
+    /** Hosted mode: the deployment owns the database connection and mapping files, so the portal shows them read-only. */
+    private volatile boolean managedConfig;
 
     public QaService(ObjectMapper json, @Value("${portal.project-dir}") String project,
             @Value("${portal.runtime-dir}") String runtime, @Value("${portal.bridge}") String bridge,
@@ -82,9 +84,15 @@ public class QaService {
         }
     }
 
+    @Value("${portal.managed-config:false}")
+    void setManagedConfig(boolean managedConfig) { this.managedConfig = managedConfig; }
+    boolean managedConfig() { return managedConfig; }
+
     public synchronized ObjectNode health() {
+        // runActive is what the deploy script waits on, so a release never interrupts a database load.
         return json.createObjectNode().put("status", "UP").put("engineAvailable", Files.isRegularFile(project.resolve("main.py")))
-                .put("bridgeAvailable", Files.isRegularFile(bridge)).put("maxUploadMB", maxUploadMb).put("activeRun", activeId).put("access", "Local workspace");
+                .put("bridgeAvailable", Files.isRegularFile(bridge)).put("maxUploadMB", maxUploadMb).put("activeRun", activeId)
+                .put("runActive", activeId != null).put("access", "Local workspace");
     }
 
     public synchronized List<ObjectNode> listRuns() {
@@ -680,7 +688,8 @@ public class QaService {
 
     public synchronized ObjectNode configuration() throws IOException {
         ObjectNode result = json.createObjectNode();
-        result.put("readOnly", true).put("databaseCredentials", "Configured in the workspace-root .env; never sent to the browser").put("maxUploadMB", maxUploadMb);
+        result.put("readOnly", true).put("managed", managedConfig).put("maxUploadMB", maxUploadMb)
+                .put("databaseCredentials", managedConfig ? "Managed by the deployment; never sent to the browser" : "Configured in the workspace-root .env; never sent to the browser");
         Path rules = project.resolve("config/qa_rules.json");
         result.set("rules", Files.isRegularFile(rules) ? json.readTree(rules.toFile()) : json.createObjectNode());
         ArrayNode mappings = result.putArray("mappings");

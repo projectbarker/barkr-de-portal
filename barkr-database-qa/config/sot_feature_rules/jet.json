@@ -3454,7 +3454,7 @@
       "severity": "ERROR"
     }
   ],
-  "mapping_count": 75,
+  "mapping_count": 81,
   "database_mapping_source": "Barkr DB Guide.xlsx",
   "process_workbook": "jet process.xlsx",
   "process_sheet": "Jet"

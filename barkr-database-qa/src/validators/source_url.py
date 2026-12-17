@@ -283,6 +283,16 @@ def _field_check_details(values, field_issues, page_text, source_fields, source_
                     else "The JSON value and website value are both null."
                 ),
             })
+        # Checked before the generic zero branch: a C21 lot size of 0 gets its specific explanation.
+        elif _zero_lot_size_is_unlisted(column, actual, page_text, source_fields, source_url, values):
+            details.append({
+                "column": column,
+                "status": "PASS",
+                "json_value": actual,
+                "website_value": None,
+                "website_evidence": "Lot size is not listed on the Century 21 page.",
+                "message": f"The source page does not provide a lot size; JSON value {actual!r} is accepted for a missing value.",
+            })
         elif _numeric_zero(actual) and _expected_from_source(column, page_text, source_fields) is None:
             details.append({
                 "column": column,
@@ -300,15 +310,6 @@ def _field_check_details(values, field_issues, page_text, source_fields, source_
                 "website_value": None,
                 "website_evidence": source_fields.get("listing_area_evidence"),
                 "message": "The listing-area unit is accepted as a default because neither JSON nor the website provides a listing-area value.",
-            })
-        elif _zero_lot_size_is_unlisted(column, actual, page_text, source_fields, source_url, values):
-            details.append({
-                "column": column,
-                "status": "PASS",
-                "json_value": actual,
-                "website_value": None,
-                "website_evidence": "Lot size is not listed on the Century 21 page.",
-                "message": f"The source page does not provide a lot size; JSON value {actual!r} is accepted for a missing value.",
             })
         elif _derived_currency_value_is_not_direct_source_field(column, source_fields):
             details.append({
@@ -553,8 +554,11 @@ def validate(conn, schema, rules, qa_run_id, table_filter=None) -> ValidatorResu
                     comparison = _compare_source_value(column, actual, expected, source_fields, page_text, source_url)
                     if comparison.status == "PASS":
                         continue
+                    # A near-identical spelling of the extracted value (FUZZY_TEXT_MATCH) is a real
+                    # spelling or mapping error; "most of the words appear on the page" must not hide it.
                     if (
-                        FIELD_SOURCE_ALIASES.get(column, column) != "description_block"
+                        comparison.comparison_method != "FUZZY_TEXT_MATCH"
+                        and FIELD_SOURCE_ALIASES.get(column, column) != "description_block"
                         and _is_substantial_partial_match(actual, page_text)
                     ):
                         continue
@@ -3370,7 +3374,25 @@ def _extract_sale_date(page_text: str) -> str | None:
         match = date_pattern.search(context)
         if match:
             return match.group(1) or next((group for group in match.groups() if group), None)
+    # Auction lot headers (Bonhams) show the sale without a label: a line holding only the date
+    # and session time ("13 April 2026, 12:00 EDT"), then the sale location or the result. That
+    # layout is sale context; a bare date anywhere else (creation, provenance) still is not.
+    for index, line in enumerate(lines):
+        header = SALE_SESSION_HEADER.fullmatch(line.strip())
+        if not header:
+            continue
+        following = [candidate.strip() for candidate in lines[index + 1 : index + 4]]
+        if any(_line_location(candidate) or SALE_RESULT_LINE.match(candidate) for candidate in following):
+            return header.group("date")
     return None
+
+
+SALE_SESSION_HEADER = re.compile(
+    r"(?P<date>\d{1,2}\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4})"
+    r",?\s+\d{1,2}:\d{2}(?:\s*[ap]\.?m\.?)?(?:\s+[A-Z]{2,5})?",
+    flags=re.I,
+)
+SALE_RESULT_LINE = re.compile(r"(?:sold for|estimate|starting bid|current bid)\b", flags=re.I)
 
 
 def _extract_location(page_text: str) -> str | None:

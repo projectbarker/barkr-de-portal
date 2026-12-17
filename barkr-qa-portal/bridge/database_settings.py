@@ -28,6 +28,23 @@ class SettingsError(Exception):
         self.code = code
 
 
+MANAGED_MESSAGE = "Database settings are managed by the deployment. Change them in the production environment and redeploy."
+
+
+def managed():
+    """Hosted portals take the connection from the deployment's environment, never from a .env file."""
+    return os.environ.get("PORTAL_MANAGED_CONFIG", "").strip().lower() == "true"
+
+
+def managed_values():
+    try:
+        port = int(os.environ.get("DB_PORT") or 5432)
+    except ValueError:
+        raise SettingsError("The deployment's DB_PORT is not a number.", "unavailable") from None
+    return {"host": os.environ.get("DB_HOST") or "localhost", "port": port, "database": os.environ.get("DB_NAME") or "",
+            "user": os.environ.get("DB_USER") or "", "password": os.environ.get("DB_PASSWORD") or ""}
+
+
 def read_file(workspace):
     path = Path(workspace) / ".env"
     if path.is_symlink():
@@ -38,8 +55,14 @@ def read_file(workspace):
 
 
 def public_settings(workspace):
+    if managed():
+        values = managed_values()
+        return {"host": values["host"], "port": values["port"], "database": values["database"], "user": values["user"],
+                "passwordSet": bool(values["password"]), "provider": "manual", "project": "",
+                "instance": os.environ.get("CLOUD_SQL_CONNECTION_NAME") or "", "version": "managed", "managed": True}
     _, content, values = read_file(workspace)
     return {
+        "managed": False,
         "host": values.get("DB_HOST") or "localhost",
         "port": int(values.get("DB_PORT") or 5432),
         "database": values.get("DB_NAME") or "barkr",
@@ -129,6 +152,8 @@ def gcloud(args):
 
 
 def catalog(project="", instance=""):
+    if managed():
+        raise SettingsError(MANAGED_MESSAGE, "managed")
     if not project:
         project = gcloud(["config", "get-value", "project", "--format=json"])
         # gcloud config get-value returns a JSON string with --format=json.
@@ -194,6 +219,8 @@ def validated(data, workspace):
 
 
 def save_settings(workspace, data):
+    if managed():
+        raise SettingsError(MANAGED_MESSAGE, "managed")
     path, original, stored = read_file(workspace)
     if data.get("version") != hashlib.sha256(original).hexdigest():
         raise SettingsError("Database settings changed. Reload the settings before saving again.", "conflict")
@@ -238,7 +265,8 @@ def save_settings(workspace, data):
 
 def test_connection(workspace, data):
     import psycopg2
-    values = validated(data, workspace)
+    # A hosted portal tests the connection it will actually use, whatever the browser sent.
+    values = managed_values() if managed() else validated(data, workspace)
     try:
         with psycopg2.connect(host=values["host"], port=values["port"], dbname=values["database"], user=values["user"], password=values["password"],
                               connect_timeout=8, options="-c statement_timeout=5000", application_name="Barkr QA connection test") as connection:

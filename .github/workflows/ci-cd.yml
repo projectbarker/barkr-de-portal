@@ -1,17 +1,31 @@
-name: Portal CI and deployment
+name: CI/CD
 
+# Branches:
+#   development -> every test job; never deploys.
+#   main        -> the same test jobs, then the tested image is deployed to
+#                  production (the de-portal VM in barkr-de-portal), only if
+#                  every job passed.
+# Production settings live in the GitHub Environment "production" (variables
+# plus the DB_PASSWORD secret). GCP access uses Workload Identity Federation:
+# there is no service-account key anywhere. Setup: infra/gcp/bootstrap.sh.
 on:
-  pull_request:
   push:
-    branches: [main]
+    branches: [development, main]
+  pull_request:
+    branches: [development, main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  # Never cancel a main run part-way: it may be deploying.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   python:
-    name: Python and PostgreSQL tests
+    name: Python tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
@@ -24,6 +38,7 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 10s --health-timeout 5s --health-retries 5
     env:
+      # The PostgreSQL integration tests create and drop their own databases here.
       ARTWORK_TEST_PORT: '5432'
       PGPASSWORD: ci-postgres-only
       PYTHONUTF8: '1'
@@ -39,18 +54,22 @@ jobs:
             requirements-dev.txt
             **/requirements.txt
       - run: python -m pip install -r requirements-dev.txt
-      - name: QA engine (including isolated PostgreSQL integration tests)
+      # Each suite runs even when an earlier one fails, so one run shows every failure.
+      - name: QA engine (including PostgreSQL integration tests)
         working-directory: barkr-database-qa
         run: python -m pytest tests -q
-      - name: Source validation and loading contracts
+      - name: SOT checker and database loaders
+        if: ${{ !cancelled() }}
         run: python -m pytest sot_checker/tests pushing_data_to_db/tests -q
-      - name: Python bridge
+      - name: Portal Python bridge
+        if: ${{ !cancelled() }}
         run: python -m pytest barkr-qa-portal/bridge -q
-      - name: Release and deployment tests
-        run: python -m pytest deploy/tests -q
+      - name: Container smoke script
+        if: ${{ !cancelled() }}
+        run: python -m pytest infra/container/tests -q
 
   frontend:
-    name: Angular tests and production build
+    name: Angular tests and build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -73,11 +92,11 @@ jobs:
           name: frontend-dist
           path: barkr-qa-portal/frontend/dist/portal/browser/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 3
 
-  build:
-    name: Spring Boot tests and release archive
-    needs: [python, frontend]
+  backend:
+    name: Spring Boot tests
+    needs: frontend
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -87,93 +106,220 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - run: python -m pip install -r barkr-database-qa/requirements.txt
+          cache: pip
+          cache-dependency-path: barkr-database-qa/requirements.txt
+      - name: Python environments the integration tests run the pipeline with
+        # Some tests call `python`, others barkr-qa-portal/.venv (the folder the launcher creates).
+        run: |
+          python -m pip install -r barkr-database-qa/requirements.txt
+          python -m venv barkr-qa-portal/.venv
+          barkr-qa-portal/.venv/bin/python -m pip install -r barkr-database-qa/requirements.txt
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '17' # same as pom.xml and the image
           cache: maven
           cache-dependency-path: barkr-qa-portal/backend/pom.xml
       - uses: actions/download-artifact@v8
         with:
           name: frontend-dist
           path: barkr-qa-portal/frontend/dist/portal/browser/
-      - name: Test and package the combined website and API
+      - name: Test and package the website and API
         working-directory: barkr-qa-portal/backend
         run: bash mvnw --batch-mode --no-transfer-progress verify
-      - name: Package code, rules, and JAR (no user data or credentials)
-        env:
-          RELEASE_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-        run: python deploy/package_release.py --release-id "$RELEASE_ID"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: portal-release
-          path: release/
-          if-no-files-found: error
-          retention-days: 14
 
-  deploy:
-    name: Deploy to Compute Engine
-    needs: build
-    # Set this repository variable only after the VM and identity are configured.
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true'
+  image:
+    name: Container image and smoke test
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    environment: production
-    concurrency:
-      group: portal-production
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
-      GCE_INSTANCE: ${{ vars.GCE_INSTANCE }}
-      GCE_ZONE: ${{ vars.GCE_ZONE }}
-      GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
-      GCP_DEPLOY_SERVICE_ACCOUNT: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
-      RELEASE_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Check deployment variables
-        shell: bash
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: de-portal:ci
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke-test the image (layout, startup, routes, CSRF, sign-in protection)
+        run: bash infra/container/smoke.sh de-portal:ci
+      # The deploy job pushes exactly this tested image; it is never rebuilt.
+      - name: Save the tested image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: docker save de-portal:ci | gzip -1 > de-portal-image.tar.gz
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          name: de-portal-image
+          path: de-portal-image.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+  lint-infra:
+    name: Workflow, shell and Compose checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install actionlint-py==1.7.12.25 shellcheck-py==0.12.0.1
+      - name: actionlint (also shellchecks every run step)
+        run: actionlint
+      - name: shellcheck
+        run: shellcheck infra/vm/*.sh infra/container/*.sh infra/gcp/*.sh scripts/*.sh
+      - name: The VM's Compose file is valid
+        env:
+          PORTAL_IMAGE: example-docker.pkg.dev/project/repo/portal@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          DB_NAME: ci
+          DB_USER: ci
+          CLOUD_SQL_CONNECTION_NAME: project:region:instance
+          PORTAL_HOSTNAME: portal.example.com
+        run: docker compose -f infra/vm/compose.yaml config --quiet
+
+  deploy:
+    name: Deploy to production
+    needs: [python, frontend, backend, image, lint-infra]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    # Includes up to 70 minutes of waiting for a running pipeline to finish.
+    timeout-minutes: 90
+    environment:
+      name: production
+      url: ${{ steps.live.outputs.url }}
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # WIF: lets google-github-actions/auth mint a token
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_REGION: ${{ vars.GCP_REGION }}
+      GCE_ZONE: ${{ vars.GCE_ZONE }}
+      GCE_INSTANCE: ${{ vars.GCE_INSTANCE }}
+      ARTIFACT_REPOSITORY: ${{ vars.ARTIFACT_REPOSITORY }}
+      PORTAL_HOSTNAME: ${{ vars.PORTAL_HOSTNAME }}
+      CLOUD_SQL_CONNECTION_NAME: ${{ vars.CLOUD_SQL_CONNECTION_NAME }}
+      DB_NAME: ${{ vars.DB_NAME }}
+      DB_USER: ${{ vars.DB_USER }}
+      DB_PASSWORD_SECRET: ${{ vars.DB_PASSWORD_SECRET }}
+      RUNTIME_BUCKET: ${{ vars.RUNTIME_BUCKET }}
+      GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+      GCP_DEPLOY_SERVICE_ACCOUNT: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the production environment's settings
+        env:
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
         run: |
           set -euo pipefail
-          for key in GCP_PROJECT_ID GCE_INSTANCE GCE_ZONE GCP_WIF_PROVIDER GCP_DEPLOY_SERVICE_ACCOUNT; do
-            if [[ -z "${!key}" ]]; then echo "Missing repository/environment variable: $key" >&2; exit 1; fi
+          for key in GCP_PROJECT_ID GCP_REGION GCE_ZONE GCE_INSTANCE ARTIFACT_REPOSITORY PORTAL_HOSTNAME \
+                     CLOUD_SQL_CONNECTION_NAME DB_NAME DB_USER DB_PASSWORD_SECRET RUNTIME_BUCKET \
+                     GCP_WIF_PROVIDER GCP_DEPLOY_SERVICE_ACCOUNT; do
+            if [[ -z "${!key}" ]]; then echo "::error::Set the variable $key in the production environment (infra/gcp/bootstrap.sh prints it)."; exit 1; fi
+            if [[ ! "${!key}" =~ ^[A-Za-z0-9@:/._-]+$ ]]; then echo "::error::$key contains characters a release can't carry."; exit 1; fi
           done
-          [[ "$GCP_PROJECT_ID" =~ ^[a-z][a-z0-9-]{4,61}[a-z0-9]$ ]]
-          [[ "$GCE_INSTANCE" =~ ^[a-z][a-z0-9-]*$ ]]
-          [[ "$GCE_ZONE" =~ ^[a-z]+-[a-z0-9]+[0-9]-[a-z]$ ]]
-          [[ "$RELEASE_ID" =~ ^[a-f0-9]{40}-[0-9]+-[0-9]+$ ]]
+          if [[ -z "$DB_PASSWORD" ]]; then echo "::error::Set the secret DB_PASSWORD in the production environment."; exit 1; fi
       - uses: actions/download-artifact@v8
         with:
-          name: portal-release
-          path: release/
+          name: de-portal-image
       - uses: google-github-actions/auth@v3
         with:
-          project_id: ${{ env.GCP_PROJECT_ID }}
-          workload_identity_provider: ${{ env.GCP_WIF_PROVIDER }}
-          service_account: ${{ env.GCP_DEPLOY_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
       - uses: google-github-actions/setup-gcloud@v3
-      - name: Verify and transfer the tested archive through IAP
-        shell: bash
+      - name: Push the tested image to Artifact Registry
+        id: image
         run: |
           set -euo pipefail
-          cd release
-          sha256sum --check portal-release.tar.gz.sha256
-          gcloud compute scp portal-release.tar.gz "$GCE_INSTANCE:barkr-$RELEASE_ID.tar.gz" \
-            --project="$GCP_PROJECT_ID" --zone="$GCE_ZONE" --tunnel-through-iap --quiet
-      - name: Install, check health, and roll back code if startup fails
-        shell: bash
+          registry="${GCP_REGION}-docker.pkg.dev"
+          repo="${registry}/${GCP_PROJECT_ID}/${ARTIFACT_REPOSITORY}/portal"
+          gunzip -c de-portal-image.tar.gz | docker load
+          docker tag de-portal:ci "${repo}:${GITHUB_SHA}"
+          gcloud auth configure-docker "$registry" --quiet
+          docker push --quiet "${repo}:${GITHUB_SHA}"
+          ref="$(docker inspect --format '{{index .RepoDigests 0}}' "${repo}:${GITHUB_SHA}")"
+          [[ "$ref" == "${repo}@sha256:"* ]] || { echo "::error::Could not read the pushed image digest."; exit 1; }
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      # GitHub stays the source of the password: a new Secret Manager version is
+      # added only when the value changed, and the release pins that version.
+      - name: Copy the database password into Secret Manager
+        id: secret
+        env:
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
         run: |
           set -euo pipefail
-          checksum="$(cut -d ' ' -f 1 release/portal-release.tar.gz.sha256)"
-          [[ "$checksum" =~ ^[a-f0-9]{64}$ ]]
-          gcloud compute ssh "$GCE_INSTANCE" \
-            --project="$GCP_PROJECT_ID" --zone="$GCE_ZONE" --tunnel-through-iap --quiet \
-            --command="sudo /usr/local/sbin/barkr-deploy \"\$HOME/barkr-$RELEASE_ID.tar.gz\" '$RELEASE_ID' '$checksum'"
+          current="$(gcloud secrets versions access latest --secret="$DB_PASSWORD_SECRET" --project="$GCP_PROJECT_ID" 2>/dev/null || true)"
+          if [[ "$current" != "$DB_PASSWORD" ]]; then
+            printf '%s' "$DB_PASSWORD" | gcloud secrets versions add "$DB_PASSWORD_SECRET" --project="$GCP_PROJECT_ID" --data-file=- --quiet >/dev/null
+            echo "Added a new version of $DB_PASSWORD_SECRET."
+          fi
+          unset current
+          version="$(gcloud secrets versions describe latest --secret="$DB_PASSWORD_SECRET" --project="$GCP_PROJECT_ID" --format='value(name.basename())')"
+          [[ "$version" =~ ^[0-9]+$ ]] || { echo "::error::Could not read the secret's version."; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Build the release bundle
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+          SECRET_VERSION: ${{ steps.secret.outputs.version }}
+        run: |
+          set -euo pipefail
+          bundle="de-portal-release-${GITHUB_SHA}"
+          mkdir -p "$bundle/systemd"
+          cp infra/vm/compose.yaml infra/vm/Caddyfile infra/vm/gcsfuse.yaml infra/vm/deploy.sh infra/vm/provision.sh "$bundle/"
+          cp infra/vm/systemd/*.service "$bundle/systemd/"
+          # Identifiers only; the password itself stays in Secret Manager.
+          {
+            echo "PORTAL_IMAGE=$IMAGE_REF"
+            echo "GIT_SHA=$GITHUB_SHA"
+            echo "PORTAL_HOSTNAME=$PORTAL_HOSTNAME"
+            echo "DB_NAME=$DB_NAME"
+            echo "DB_USER=$DB_USER"
+            echo "CLOUD_SQL_CONNECTION_NAME=$CLOUD_SQL_CONNECTION_NAME"
+            echo "GCP_PROJECT_ID=$GCP_PROJECT_ID"
+            echo "DB_PASSWORD_SECRET=$DB_PASSWORD_SECRET"
+            echo "DB_PASSWORD_SECRET_VERSION=$SECRET_VERSION"
+            echo "RUNTIME_BUCKET=$RUNTIME_BUCKET"
+          } > "$bundle/release.env"
+      - name: Release on the VM (waits for a running pipeline, rolls back if unhealthy)
+        run: |
+          set -euo pipefail
+          bundle="de-portal-release-${GITHUB_SHA}"
+          flags=(--project="$GCP_PROJECT_ID" --zone="$GCE_ZONE" --tunnel-through-iap --quiet)
+          gcloud compute scp --recurse "$bundle" "${GCE_INSTANCE}:" "${flags[@]}"
+          gcloud compute ssh "$GCE_INSTANCE" "${flags[@]}" --command="sudo bash $bundle/deploy.sh install $bundle"
+      - name: Smoke-test the live site
+        id: live
+        run: |
+          set -euo pipefail
+          python3 infra/container/container_smoke.py --skip-layout --allow-setup --attempts 30 --url "https://${PORTAL_HOSTNAME}"
+          echo "url=https://${PORTAL_HOSTNAME}" >> "$GITHUB_OUTPUT"
+      - name: Summary
+        if: ${{ always() }}
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: |
+          {
+            echo "### Production release \`${GITHUB_SHA::12}\`"
+            echo ""
+            echo "- Site: https://${PORTAL_HOSTNAME}"
+            echo "- Image: \`${IMAGE_REF:-not pushed}\`"
+            echo ""
+            echo "Roll back to the previous release:"
+            echo '```'
+            echo "gcloud compute ssh ${GCE_INSTANCE} --project=${GCP_PROJECT_ID} --zone=${GCE_ZONE} --tunnel-through-iap --command='sudo /opt/de-portal/deploy.sh rollback'"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -27,8 +27,8 @@ interface Preview { columns: string[]; rows: string[][]; truncated?: boolean; ki
 interface AffectedIdsPage { row: number; page: number; pageSize: number; total: number; unfilteredTotal?: number; search?: string; pages: number; affected_ids: string[]; }
 interface AffectedIdsState { busy: boolean; error?: string; value?: AffectedIdsPage; }
 interface MappingFile {name: string; bytes: number; sha256: string;}
-interface Configuration { readOnly: boolean; maxUploadMB: number; rules: {global_rules: Record<string, boolean>; status_policy: Record<string, boolean>}; mappings: MappingFile[]; }
-interface DatabaseSettings {host: string; port: number; database: string; user: string; passwordSet: boolean; provider: 'cloud' | 'manual'; project: string; instance: string; version: string;}
+interface Configuration { readOnly: boolean; managed?: boolean; maxUploadMB: number; rules: {global_rules: Record<string, boolean>; status_policy: Record<string, boolean>}; mappings: MappingFile[]; }
+interface DatabaseSettings {host: string; port: number; database: string; user: string; passwordSet: boolean; provider: 'cloud' | 'manual'; project: string; instance: string; version: string; managed?: boolean;}
 interface CloudSqlCatalog {project: string; instances: {name: string; region: string; connectionName: string; host: string}[]; instance: string; databases: string[]; users: {name: string; type: string}[];}
 const ASSETS = ['all', 'artwork', 'watch', 'jewelry', 'card', 'car', 'jet', 'memorabilia', 'gpu'];
 const isActive = (r: Run) => ['QUEUED', 'RUNNING'].includes(r.status);
@@ -682,7 +682,7 @@ class ConfigPage {
     const input = event.target as HTMLInputElement;
     const file = input.files?.[0];
     if (!file) return;
-    if (this.mappingBusy() || this.p.active()) { input.value = ''; return; }
+    if (this.mappingBusy() || this.p.active() || this.config()?.managed) { input.value = ''; return; }
     this.mappingBusy.set(mapping.name); this.mappingError.set(''); this.mappingNotice.set('');
     try {
       if (!/\.json$/i.test(file.name) || !file.size) throw new Error('Choose a non-empty JSON file.');
@@ -703,7 +703,7 @@ class ConfigPage {
   }
   async loadDatabase() {
     this.databaseLoading.set(true); this.databaseError.set(''); this.notice.set('');
-    try { this.applySettings(await this.p.api<DatabaseSettings>('/configuration/database')); if (this.provider === 'cloud') await this.loadCloud(); }
+    try { this.applySettings(await this.p.api<DatabaseSettings>('/configuration/database')); if (this.provider === 'cloud' && !this.settings()?.managed) await this.loadCloud(); }
     catch (e) { this.databaseError.set((e as Error).message); }
     finally { this.databaseLoading.set(false); }
   }
@@ -738,13 +738,15 @@ class ConfigPage {
   }
   keepsPassword() { const stored = this.settings(); return !!stored?.passwordSet && stored.host === this.host.trim() && stored.user === this.user.trim(); }
   valid() {
+    // A hosted portal tests the deployment's own connection; there is nothing to fill in.
+    if (this.settings()?.managed) return true;
     return !!this.settings() && !!this.host.trim() && Number.isInteger(this.port) && this.port > 0 && this.port < 65536 && !!this.database.trim() && !!this.user.trim()
       && (!this.settings()?.passwordSet || this.keepsPassword() || !!this.password)
       && (this.provider === 'manual' || (!!this.project && !!this.instance && !!this.cloud()?.databases.includes(this.database) && !!this.cloud()?.users.some(row => row.name === this.user)));
   }
   private payload() { return {provider: this.provider, host: this.host, port: this.port, database: this.database, user: this.user, project: this.project, instance: this.instance, password: this.password === '' ? null : this.password, version: this.settings()?.version}; }
   async saveDatabase() {
-    if (!this.valid() || this.busy() || this.cloudLoading() || this.p.active()) return;
+    if (this.settings()?.managed || !this.valid() || this.busy() || this.cloudLoading() || this.p.active()) return;
     this.busy.set('save'); this.databaseError.set(''); this.notice.set('');
     try {
       this.applySettings(await this.p.api<DatabaseSettings>('/configuration/database', {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(this.payload())}));

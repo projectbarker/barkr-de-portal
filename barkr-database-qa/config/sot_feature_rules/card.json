@@ -3416,7 +3416,7 @@
       "severity": "ERROR"
     }
   ],
-  "mapping_count": 78,
+  "mapping_count": 77,
   "database_mapping_source": "Barkr DB Guide.xlsx",
   "process_workbook": "card process.xlsx",
   "process_sheet": "Card"

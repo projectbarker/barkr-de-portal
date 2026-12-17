@@ -17,6 +17,52 @@ from src.schema_manifest import (
 from src import local_loader
 
 
+# verified-barkr-database.sql still links these feature tables to the legacy AuctionLot
+# (auction_lot_id). The unified development schema that the SOT gate and the push loaders
+# use (sot_checker/SOT_Guidelines/barkr-unified-db-dev.sql) has the listing link, and the
+# loaders write it, so the mappings are checked against that schema for these columns only.
+# Remove an entry once the verified dump has the column; _assert_mapped_columns_exist fails then.
+COLUMNS_NEWER_THAN_VERIFIED_DDL = {
+    ("JetFeatures", "asset_listing_id"),
+    ("MemorabiliaFeatures", "asset_listing_id"),
+    ("MemorabiliaFeatures", "memorabilia_type_id"),
+}
+UNIFIED_DDL_PATH = Path(__file__).resolve().parents[2] / "sot_checker" / "SOT_Guidelines" / "barkr-unified-db-dev.sql"
+
+
+def _ddl_has_column(ddl, table, column):
+    table_match = re.search(
+        rf'^CREATE TABLE public\."{re.escape(table)}" \((.*?)^\);',
+        ddl,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    return bool(table_match) and bool(
+        re.search(rf'^\s+"?{re.escape(column)}"?\s+', table_match.group(1), flags=re.MULTILINE)
+    )
+
+
+def _assert_mapped_columns_exist(rules, verified_ddl, label):
+    unified_ddl = UNIFIED_DDL_PATH.read_text(encoding="utf-8")
+    for mapping in rules["mappings"]:
+        table, column = mapping["db_table"], mapping["db_column"]
+        if (table, column) in COLUMNS_NEWER_THAN_VERIFIED_DDL:
+            assert not _ddl_has_column(verified_ddl, table, column), (
+                f"verified-barkr-database.sql now has {table}.{column}; remove it from COLUMNS_NEWER_THAN_VERIFIED_DDL"
+            )
+            assert _ddl_has_column(unified_ddl, table, column), f"Missing mapped {label} column {table}.{column}"
+        else:
+            assert _ddl_has_column(verified_ddl, table, column), f"Missing mapped {label} column {table}.{column}"
+
+
+@pytest.mark.parametrize("asset", ["artwork", "card", "car", "gpu", "jet", "jewelry", "memorabilia", "watch"])
+def test_mapping_count_matches_the_mappings(asset):
+    rules = json.loads(
+        (Path(__file__).resolve().parents[1] / "config" / "sot_feature_rules" / f"{asset}.json").read_text(encoding="utf-8")
+    )
+    assert rules["mapping_count"] == len(rules["mappings"])
+    assert rules["feature_count"] == len(rules["features"])
+
+
 def test_currency_code_is_normalized_to_uppercase_for_cloud_sql():
     assert local_loader._currency_code("gbp") == "GBP"
     assert local_loader._currency_code(" USD ") == "USD"
@@ -58,17 +104,24 @@ def test_schema_manifest_contains_exactly_82_unique_tables():
 def test_development_schema_requires_only_present_asset_tables():
     required = required_tables_for_asset_types({"artwork"}, require_full_schema=False)
 
-    assert "AuctionLot" in required
+    # Every asset now uses the generalized listing path (SaleEvent -> AssetListing),
+    # not the legacy AuctionSale/AuctionLot/LotProcessing tables.
+    assert "AssetListing" in required
+    assert "AssetProcessing" in required
+    assert "AuctionLot" not in required
     assert "ArtworkFeatures" in required
     assert "WatchFeatures" not in required
-    assert len(required) == 13
+    assert len(required) == 16
 
 
 def test_development_schema_requires_six_watch_specific_tables():
     required = required_tables_for_asset_types({"watch"}, require_full_schema=False)
 
-    assert "AuctionLot" in required
-    assert "LotProcessing" in required
+    # Every asset now uses the generalized listing path (SaleEvent -> AssetListing),
+    # not the legacy AuctionSale/AuctionLot/LotProcessing tables.
+    assert "AssetListing" in required
+    assert "AssetProcessing" in required
+    assert "AuctionLot" not in required
     assert "WatchFeatures" in required
     assert "WatchBrandModel" in required
     assert "WatchCaseMaterial" in required
@@ -77,7 +130,7 @@ def test_development_schema_requires_six_watch_specific_tables():
     assert "WatchGoldType" in required
     assert "WatchCaseSize" not in required
     assert "WatchMovementType" not in required
-    assert len(required) == 13
+    assert len(required) == 16
 
 
 def test_development_schema_requires_all_jet_tables():
@@ -94,7 +147,7 @@ def test_development_schema_requires_all_jet_tables():
             "VREFRating",
         )
     ).issubset(required)
-    assert len(required) == 14
+    assert len(required) == 17
 
 
 def test_development_schema_requires_all_jewelry_tables():
@@ -114,7 +167,7 @@ def test_development_schema_requires_all_jewelry_tables():
             "JewelryPrimary",
         )
     ).issubset(required)
-    assert len(required) == 17
+    assert len(required) == 20
 
 
 def test_development_schema_requires_all_memorabilia_tables():
@@ -126,7 +179,7 @@ def test_development_schema_requires_all_memorabilia_tables():
     assert "MemorabiliaPopCultureFeatures" in required
     assert "MemorabiliaLeagueTeam" in required
     assert "MemorabiliaSeriesRace" in required
-    assert len(required) == 30
+    assert len(required) == 34
 
 
 def test_full_schema_requires_all_manifest_tables():
@@ -291,26 +344,14 @@ def test_jet_rules_match_workbooks_and_verified_schema():
     assert rules["source_sheet"] == "Jet_Features"
     assert rules["process_workbook"] == "jet process.xlsx"
     assert rules["process_sheet"] == "Jet"
-    assert rules["feature_count"] == 54
-    assert rules["mapping_count"] == 82
-    assert len(rules["mappings"]) == 82
+    assert rules["feature_count"] == 46
+    assert rules["mapping_count"] == len(rules["mappings"]) == 81
     assert rules["features"]["make"]["sample"] == "LAKE TURBO RENEGADE LA-270"
     assert rules["features"]["sale_id"]["missing_value"] == {"allowed": False, "representation": "null"}
     assert rules["features"]["serial_number"]["missing_value"] == {"allowed": True, "representation": "null_or_omitted"}
     assert rules["features"]["exterior_condition"]["db_column"] == "exterior_configuration"
 
-    for mapping in rules["mappings"]:
-        table = mapping["db_table"]
-        column = mapping["db_column"]
-        table_match = re.search(
-            rf'^CREATE TABLE public\."{re.escape(table)}" \((.*?)^\);',
-            ddl,
-            flags=re.MULTILINE | re.DOTALL,
-        )
-        assert table_match, f"Missing mapped Jet table {table}"
-        assert re.search(rf'^\s+"?{re.escape(column)}"?\s+', table_match.group(1), flags=re.MULTILINE), (
-            f"Missing mapped Jet column {table}.{column}"
-        )
+    _assert_mapped_columns_exist(rules, ddl, "Jet")
 
 
 def test_jewelry_rules_match_current_workbooks_and_verified_schema():
@@ -320,22 +361,24 @@ def test_jewelry_rules_match_current_workbooks_and_verified_schema():
 
     assert rules["source_workbook"] == "Jewelry (1).xlsx"
     assert rules["source_sheet"] == "Jewelry_Features"
-    assert rules["process_workbook"] == "Jewelry_process.xlsx"
-    assert rules["process_sheet"] == "Jewelry"
-    assert rules["feature_count"] == 83
-    assert rules["mapping_count"] == 109
-    assert len(rules["mappings"]) == 109
+    assert rules["process_workbook"] == "Jewelry (2).xlsx"
+    assert rules["process_sheet"] == "JewelryV2"
+    assert rules["feature_count"] == 70
+    assert rules["mapping_count"] == 116
+    assert len(rules["mappings"]) == 116
 
     for field in (
         "product_name",
-        "brand_and_model_identifiers",
-        "primary_metal_specification",
-        "primary_gemstone_specification",
-        "diamond_set_specification",
-        "pearl_specification",
-        "design_style_and_motif",
-        "enamel_color",
-        "inclusions_and_certification",
+        "brand_identifier",
+        "model_identifier",
+        "primary_metal_type",
+        "gemstone_type",
+        "diamond_type",
+        "pearl_type",
+        "design_style",
+        "design_motif",
+        "enamel_primary_color",
+        "inclusions_note",
     ):
         assert rules["features"][field]["nullable"] is True
         assert rules["features"][field]["missing_value"] == {
@@ -343,8 +386,9 @@ def test_jewelry_rules_match_current_workbooks_and_verified_schema():
             "representation": "null_or_omitted",
         }
 
-    fluorescence = rules["features"]["diamond_fluorescence"]
-    assert fluorescence["json_key"] == "diamond_flouresence"
+    # The approved JSON spelling is diamond_floresence; it maps to the DB fluorescence column.
+    fluorescence = rules["features"]["diamond_floresence"]
+    assert fluorescence["json_key"] == "diamond_floresence"
     assert fluorescence["db_table"] == "JewelryDiamond"
     assert fluorescence["db_column"] == "diamond_fluorescence"
 
@@ -434,6 +478,8 @@ def test_jewelry_foreign_key_relationships_are_explicit_and_complete():
                 "diamond_cut_grade",
                 "diamond_brand",
                 "diamond_certification",
+                "diamond_certificate",
+                "diamond_potential",
                 "diamond_source",
                 "diamond_mounting",
                 "diamond_polish",
@@ -445,7 +491,7 @@ def test_jewelry_foreign_key_relationships_are_explicit_and_complete():
             "JewelryFeatures",
             "pearl_id",
             "pearl_id",
-            ("pearl_type", "pearl_color", "pearl_luster"),
+            ("pearl_type", "pearl_diameter", "pearl_color", "pearl_luster"),
         ),
         "JewelryEnamel": (
             "JewelryFeatures",
@@ -471,26 +517,16 @@ def test_memorabilia_rules_match_workbooks_and_verified_schema():
     assert rules["source_sheet"] == "Memorabilia_Features"
     assert rules["process_workbook"] == "Memorabili_process.xlsx"
     assert rules["process_sheet"] == "Memorabilia"
-    assert rules["mapping_count"] == 120
+    assert rules["mapping_count"] == len(rules["mappings"]) == 120
     assert rules["features"]["memorabilia_type"]["allowed_values"] == ["Sports", "Automotive", "Pop Culture"]
 
-    excluded = [mapping for mapping in rules["mappings"] if mapping.get("qa_excluded")]
-    assert len(excluded) == 1
-    assert excluded[0]["json_key"] == "memorabilia_type"
-    assert excluded[0]["db_column"] == "auto_memorabilia_type"
+    assert not [mapping for mapping in rules["mappings"] if mapping.get("qa_excluded")]
+    type_mappings = [mapping for mapping in rules["mappings"] if mapping["json_key"] == "memorabilia_type"]
+    assert [(mapping["db_table"], mapping["db_column"]) for mapping in type_mappings] == [
+        ("MemorabiliaType", "memorabilia_type")
+    ]
 
-    for mapping in rules["mappings"]:
-        table = mapping["db_table"]
-        column = mapping["db_column"]
-        table_match = re.search(
-            rf'^CREATE TABLE public\."{re.escape(table)}" \((.*?)^\);',
-            ddl,
-            flags=re.MULTILINE | re.DOTALL,
-        )
-        assert table_match, f"Missing mapped Memorabilia table {table}"
-        assert re.search(rf'^\s+"?{re.escape(column)}"?\s+', table_match.group(1), flags=re.MULTILINE), (
-            f"Missing mapped Memorabilia column {table}.{column}"
-        )
+    _assert_mapped_columns_exist(rules, ddl, "Memorabilia")
 
     corrected = {
         (mapping["db_table"], mapping["db_column"]): mapping
@@ -1199,20 +1235,20 @@ class _NullLogger:
 
 
 def _focused_watch_schema():
+    # The focused verifier runs only on the generalized listing schema:
+    # AssetProcessing -> AssetListing -> SaleEvent, with features keyed by asset_listing_id.
     table_names = {
-        "LotProcessing": "LotProcessing",
-        "AuctionLot": "AuctionLot",
-        "AuctionSale": "AuctionSale",
+        "AssetProcessing": "AssetProcessing",
+        "AssetListing": "AssetListing",
+        "SaleEvent": "SaleEvent",
         "WatchFeatures": "WatchFeatures",
-        "Currency": "Currency",
         "WatchBrandModel": "WatchBrandModel",
     }
     column_map = {
-        "LotProcessing": {"lot_process_id", "auction_lot_id", "json_id"},
-        "AuctionLot": {"auction_lot_id", "auction_sale_id"},
-        "AuctionSale": {"auction_sale_id", "currency_id"},
-        "WatchFeatures": {"watch_id", "auction_lot_id", "brand_model_id", "reference_number"},
-        "Currency": {"currency_id", "currency_code"},
+        "AssetProcessing": {"lot_process_id", "asset_listing_id", "json_id"},
+        "AssetListing": {"asset_listing_id", "sale_event_id"},
+        "SaleEvent": {"sale_event_id"},
+        "WatchFeatures": {"watch_id", "asset_listing_id", "brand_model_id", "reference_number"},
         "WatchBrandModel": {"brand_model_id", "brand", "model"},
     }
     return table_names, column_map
@@ -1222,7 +1258,6 @@ def test_focused_verifier_emits_sql_fkey_and_resolved_value(monkeypatch, tmp_pat
     record = {
         "ID": "342e0d3e-9c21-4e94-abd3-286dd113bac6",
         "asset_type": "Watch",
-        "currency": "USD",
         "brand": "Rolex",
         "reference_number": "126610LN",
     }
@@ -1234,58 +1269,62 @@ def test_focused_verifier_emits_sql_fkey_and_resolved_value(monkeypatch, tmp_pat
         db_verifier,
         "_load_asset_mappings",
         lambda _asset_type: [
-            {"json_key": "currency", "db_table": "Currency", "db_column_normalized": "currency_code", "db_data_type": "text"},
             {"json_key": "brand", "db_table": "WatchBrandModel", "db_column_normalized": "brand", "db_data_type": "text"},
             {"json_key": "reference_number", "db_table": "WatchFeatures", "db_column_normalized": "reference_number", "db_data_type": "text"},
         ],
     )
 
     def fake_select(_conn, sql, _params):
-        if 'FROM "LotProcessing"' in sql:
-            return [{"lot_process_id": 1, "auction_lot_id": "lot-1", "json_id": record["ID"]}], None
-        if 'FROM "AuctionLot"' in sql:
-            return [{"auction_lot_id": "lot-1", "auction_sale_id": "sale-1"}], None
-        if 'FROM "AuctionSale"' in sql and 'LEFT JOIN "Currency"' not in sql:
-            return [{"auction_sale_id": "sale-1"}], None
-        if 'SELECT "watch_id"' in sql:
-            return [{"watch_id": 7, "auction_lot_id": "lot-1"}], None
-        if 'LEFT JOIN "Currency"' in sql:
-            return [{"foreign_key_value": 10, "referenced_record_id": 10, "resolved_value": "USD"}], None
         if 'LEFT JOIN "WatchBrandModel"' in sql:
-            return [{"foreign_key_value": 20, "referenced_record_id": 20, "resolved_value": "Rolex"}], None
-        if 'AS "actual_value"' in sql:
-            return [{"actual_value": "126610LN"}], None
+            return [{
+                "foreign_key_value": 20,
+                "referenced_record_id": 20,
+                "referenced_row": {"brand_model_id": 20, "brand": "Rolex", "model": None},
+            }], None
         if 'COUNT(*) AS "duplicate_count"' in sql:
             return [{"duplicate_count": 1}], None
+        if 'FROM "AssetProcessing"' in sql:
+            return [{"lot_process_id": 1, "asset_listing_id": "listing-1", "json_id": record["ID"]}], None
+        if 'FROM "AssetListing"' in sql:
+            return [{"asset_listing_id": "listing-1", "sale_event_id": "sale-1"}], None
+        if 'FROM "SaleEvent"' in sql:
+            return [{"sale_event_id": "sale-1"}], None
+        if 'SELECT "watch_id", "asset_listing_id"' in sql:
+            return [{"watch_id": 7, "asset_listing_id": "listing-1"}], None
+        if 'SELECT * FROM "WatchFeatures"' in sql:
+            return [{"watch_id": 7, "asset_listing_id": "listing-1", "reference_number": "126610LN"}], None
         raise AssertionError(sql)
 
     monkeypatch.setattr(db_verifier, "_run_select", fake_select)
     result = db_verifier.verify_batches(object(), [batch])
 
-    currency = next(row for row in result.rows if row.get("field") == "currency")
+    brand = next(row for row in result.rows if row.get("field") == "brand")
     direct = next(row for row in result.rows if row.get("field") == "reference_number")
-    assert currency["status"] == "PASS"
-    assert currency["sql"].startswith("SELECT src.")
-    assert '"' not in currency["sql_readable"]
-    assert currency["fkey"] == 10
-    assert currency["foreign_key_value"] == 10
-    assert currency["value"] == "USD"
-    assert currency["query_parameters"] == {"auction_sale_id": "sale-1"}
+    assert brand["status"] == "PASS"
+    assert brand["sql"].startswith("SELECT src.")
+    assert '"' not in brand["sql_readable"]
+    assert brand["fkey"] == 20
+    assert brand["foreign_key_value"] == 20
+    assert brand["value"] == "Rolex"
+    assert brand["query_parameters"] == {"asset_listing_id": "listing-1"}
+    assert direct["status"] == "PASS"
     assert direct["fkey"] is None
     assert direct["value"] == "126610LN"
 
     report = db_pipeline._build_query_verification_report(
         {"input_file": "watch.json", "verification_queries": result.queries}, result.rows
     )
-    currency_check = next(item for item in report["record_checks"] if item.get("check_id") == currency["check_id"])
-    assert currency_check["query"]["sql"] == currency["sql"]
-    assert currency_check["query"]["sql_readable"] == currency["sql_readable"]
-    assert currency_check["fkey"] == 10
-    assert currency_check["value"] == "USD"
+    brand_check = next(item for item in report["record_checks"] if item.get("check_id") == brand["check_id"])
+    # Report format v2 stores each SQL once in query_templates; record checks reference it by query_id.
+    templates = {item["query_id"]: item["sql"] for item in report["query_templates"]}
+    assert "sql" not in brand_check["query"]
+    assert templates[brand_check["query"]["query_id"]] == brand["sql"]
+    assert brand_check["fkey"] == 20
+    assert brand_check["value"] == "Rolex"
 
 
 def test_focused_verifier_skips_fields_when_parent_record_is_missing(monkeypatch, tmp_path):
-    record = {"ID": "missing-id", "asset_type": "Watch", "currency": "USD"}
+    record = {"ID": "missing-id", "asset_type": "Watch", "reference_number": "126610LN"}
     batch = type("Batch", (), {"records": (record,), "path": tmp_path / "watch.json"})()
     table_names, column_map = _focused_watch_schema()
     monkeypatch.setattr(db_verifier, "_resolve_table_names", lambda _conn: table_names)
@@ -1294,15 +1333,15 @@ def test_focused_verifier_skips_fields_when_parent_record_is_missing(monkeypatch
         db_verifier,
         "_load_asset_mappings",
         lambda _asset_type: [
-            {"json_key": "currency", "db_table": "Currency", "db_column_normalized": "currency_code", "db_data_type": "text"}
+            {"json_key": "reference_number", "db_table": "WatchFeatures", "db_column_normalized": "reference_number", "db_data_type": "text"}
         ],
     )
     monkeypatch.setattr(db_verifier, "_run_select", lambda *_args: ([], None))
 
     result = db_verifier.verify_batches(object(), [batch])
 
-    existence = next(row for row in result.rows if row["check_id"] == "EXISTS-LOT-PROCESSING")
-    field = next(row for row in result.rows if row.get("field") == "currency")
+    existence = next(row for row in result.rows if row["check_id"] == "EXISTS-ASSET-PROCESSING")
+    field = next(row for row in result.rows if row.get("field") == "reference_number")
     assert result.missing_records == 1
     assert existence["status"] == "MISSING_RECORD"
     assert field["status"] == "SKIPPED_DEPENDENCY_FAILURE"
@@ -1313,9 +1352,9 @@ def test_focused_verifier_skips_fields_when_parent_record_is_missing(monkeypatch
 @pytest.mark.parametrize(
     ("query_rows", "query_error", "rules", "expected_status"),
     [
-        ([{"foreign_key_value": 10, "referenced_record_id": None, "resolved_value": None}], None, [], "ORPHAN_FOREIGN_KEY"),
-        ([{"foreign_key_value": 10, "referenced_record_id": 10, "resolved_value": "EUR"}], None, [], "FAIL"),
-        ([{"foreign_key_value": None, "referenced_record_id": None, "resolved_value": None}], None, ["required"], "FAIL"),
+        ([{"foreign_key_value": 10, "referenced_record_id": None, "referenced_row": None}], None, [], "ORPHAN_FOREIGN_KEY"),
+        ([{"foreign_key_value": 10, "referenced_record_id": 10, "referenced_row": {"currency_id": 10, "currency_code": "EUR"}}], None, [], "FAIL"),
+        ([{"foreign_key_value": None, "referenced_record_id": None, "referenced_row": None}], None, ["required"], "FAIL"),
         ([], "database unavailable", [], "QUERY_ERROR"),
     ],
 )
@@ -1328,20 +1367,20 @@ def test_focused_foreign_key_failure_modes(monkeypatch, query_rows, query_error,
         "rules": rules,
     }
     record = {"ID": "json-1", "asset_type": "Watch", "currency": "USD"}
-    context = {"auction_sale": {"auction_sale_id": "sale-1"}}
+    context = {"auction_lot": {"asset_listing_id": "listing-1"}}
     monkeypatch.setattr(db_verifier, "_run_select", lambda *_args: (query_rows, query_error))
 
     row = db_verifier._verify_foreign_key_field(
         object(), "run-1", "watch.json", 1, record, mapping, context,
-        {"AuctionSale": "AuctionSale", "Currency": "Currency"},
-        {"AuctionSale": {"auction_sale_id", "currency_id"}, "Currency": {"currency_id", "currency_code"}},
+        {"AssetPrice": "AssetPrice", "Currency": "Currency"},
+        {"AssetPrice": {"asset_price_id", "asset_listing_id", "currency_id"}, "Currency": {"currency_id", "currency_code"}},
         db_verifier.COMMON_LOOKUP_RELATIONSHIPS["Currency"], "USD", "FIELD-WATCH-CURRENCY",
-        {"json_id": "json-1", "auction_sale_id": "sale-1"},
+        {"json_id": "json-1", "asset_listing_id": "listing-1"},
     )
 
     assert row["status"] == expected_status
     assert row["sql"]
-    assert row["query_parameters"] == {"auction_sale_id": "sale-1"}
+    assert row["query_parameters"] == {"asset_listing_id": "listing-1"}
 
 
 def test_jet_make_foreign_key_query_starts_at_jet_features(monkeypatch):
@@ -1350,7 +1389,11 @@ def test_jet_make_foreign_key_query_starts_at_jet_features(monkeypatch):
     def fake_select(_conn, sql, params):
         captured["sql"] = sql
         captured["params"] = params
-        return [{"foreign_key_value": 12, "referenced_record_id": 12, "resolved_value": "Gulfstream"}], None
+        return [{
+            "foreign_key_value": 12,
+            "referenced_record_id": 12,
+            "referenced_row": {"make_model_id": 12, "make": "Gulfstream", "model": "G650", "sub_model": None},
+        }], None
 
     monkeypatch.setattr(db_verifier, "_run_select", fake_select)
     row = db_verifier._verify_foreign_key_field(
@@ -1366,16 +1409,16 @@ def test_jet_make_foreign_key_query_starts_at_jet_features(monkeypatch):
             "db_data_type": "character varying(255)",
             "rules": ["required"],
         },
-        {"auction_lot": {"auction_lot_id": "lot-jet-1"}},
+        {"auction_lot": {"asset_listing_id": "listing-jet-1"}},
         {"JetFeatures": "JetFeatures", "JetMakeModel": "JetMakeModel"},
         {
-            "JetFeatures": {"auction_lot_id", "make_model_id"},
+            "JetFeatures": {"asset_listing_id", "make_model_id"},
             "JetMakeModel": {"make_model_id", "make", "model", "sub_model"},
         },
         db_verifier.ASSET_LOOKUP_RELATIONSHIPS["jet"]["JetMakeModel"],
         "Gulfstream",
         "FIELD-JET-MAKE",
-        {"json_id": "jet-1", "auction_lot_id": "lot-jet-1"},
+        {"json_id": "jet-1", "asset_listing_id": "listing-jet-1"},
     )
 
     assert row["status"] == "PASS"
@@ -1387,7 +1430,7 @@ def test_jet_make_foreign_key_query_starts_at_jet_features(monkeypatch):
     assert row["resolved_value"] == "Gulfstream"
     assert 'FROM "JetFeatures" AS src' in captured["sql"]
     assert 'LEFT JOIN "JetMakeModel" AS ref' in captured["sql"]
-    assert captured["params"] == ("lot-jet-1",)
+    assert captured["params"] == ("listing-jet-1",)
 
 
 def test_memorabilia_player_query_follows_sport_branch_id(monkeypatch):
@@ -1396,7 +1439,11 @@ def test_memorabilia_player_query_follows_sport_branch_id(monkeypatch):
     def fake_select(_conn, sql, params):
         captured["sql"] = sql
         captured["params"] = params
-        return [{"foreign_key_value": 7, "referenced_record_id": 7, "resolved_value": "Babe Ruth"}], None
+        return [{
+            "foreign_key_value": 7,
+            "referenced_record_id": 7,
+            "referenced_row": {"player_id": 7, "player": "Babe Ruth"},
+        }], None
 
     monkeypatch.setattr(db_verifier, "_run_select", fake_select)
     row = db_verifier._verify_foreign_key_field(
@@ -1616,7 +1663,11 @@ def test_google_cloud_discovery_returns_memorabilia_records(monkeypatch):
 
 
 def test_cloud_field_check_does_not_claim_json_value_comparison(monkeypatch):
-    monkeypatch.setattr(db_verifier, "_run_select", lambda *_args: ([{"actual_value": "126610LN"}], None))
+    monkeypatch.setattr(
+        db_verifier,
+        "_run_select",
+        lambda *_args: ([{"asset_listing_id": "listing-1", "reference_number": "126610LN"}], None),
+    )
     row = db_verifier._verify_direct_field(
         object(), "run-1", "google_cloud_watch.json", 1,
         {"ID": "id-1", "asset_type": "Watch"}, "watch",
@@ -1627,10 +1678,10 @@ def test_cloud_field_check_does_not_claim_json_value_comparison(monkeypatch):
             "db_data_type": "text",
             "rules": ["required"],
         },
-        {"auction_lot": {"auction_lot_id": "lot-1"}},
+        {"auction_lot": {"asset_listing_id": "listing-1"}},
         {"WatchFeatures": "WatchFeatures"},
-        {"WatchFeatures": {"auction_lot_id", "reference_number"}},
-        None, "FIELD-WATCH-REFERENCE-NUMBER", {"json_id": "id-1", "auction_lot_id": "lot-1"},
+        {"WatchFeatures": {"asset_listing_id", "reference_number"}},
+        None, "FIELD-WATCH-REFERENCE-NUMBER", {"json_id": "id-1", "asset_listing_id": "listing-1"},
         False,
     )
 
@@ -1844,16 +1895,18 @@ def test_check_json_menu_selects_watch(monkeypatch, capsys):
 
     assert main_module._prompt_pipeline_selection() == ("check-json", "watch")
     output = capsys.readouterr().out
-    assert "Check JSON → Cloud Database QA" in output
+    # Check JSON mode now verifies every supported asset type (db_pipeline._run_check_json_cloud_qa).
+    assert "Check JSON -> Cloud Database QA" in output
     assert "1. Artwork" in output
     assert "2. Card" in output
     assert "3. Watch" in output
-    assert "4. All" in output
-    assert "4. Jewelry" not in output
+    assert "4. Jewelry" in output
+    assert "8. Gpu" in output
+    assert "9. All" in output
 
 
 def test_check_json_menu_selects_all_supported_assets(monkeypatch):
-    answers = iter(["2", "4"])
+    answers = iter(["2", "9"])
     monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
     assert main_module._prompt_pipeline_selection() == ("check-json", "all")
 

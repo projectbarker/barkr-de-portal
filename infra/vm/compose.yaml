@@ -1,0 +1,112 @@
+# The DE portal on its VM: three containers behind one HTTPS address.
+#
+#   caddy            :443  HTTPS certificate (Let's Encrypt), forwards to the portal
+#   portal           :8080 Angular site + Spring Boot API + Python pipeline (one image)
+#   cloud-sql-proxy  :5432 IAM-authenticated link to Cloud SQL in barker-365316
+#
+# Values come from /opt/de-portal/release.env, which CI writes for every release
+# (see deploy.sh). Every file the app keeps lives in the Cloud Storage bucket
+# mounted at /mnt/gcs/de-portal; nothing the app writes stays on the VM disk.
+name: de-portal
+
+x-logging: &logging
+  # Container logs go to Cloud Logging. `docker compose logs` keeps working
+  # through Docker's local dual-logging cache.
+  driver: gcplogs
+
+services:
+  portal:
+    image: ${PORTAL_IMAGE:?PORTAL_IMAGE is set in release.env by CI}
+    restart: unless-stopped
+    depends_on:
+      cloud-sql-proxy:
+        condition: service_started
+    environment:
+      # Database settings and mapping files are owned by the deployment, so the
+      # Configuration page shows them read-only.
+      PORTAL_MANAGED_CONFIG: "true"
+      # Trust Caddy's X-Forwarded-* headers: correct https scheme and host for
+      # redirects, Secure cookies, the cross-origin check and the real client IP.
+      SERVER_FORWARD_HEADERS_STRATEGY: native
+      DB_HOST: cloud-sql-proxy
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:?}
+      DB_USER: ${DB_USER:?}
+      DB_PASSWORD_FILE: /run/secrets/db_password
+      CLOUD_SQL_CONNECTION_NAME: ${CLOUD_SQL_CONNECTION_NAME:?}
+      QA_SOURCE_MODE: READ_ONLY
+      # Upload staging and Python temp files use the VM disk, not the bucket.
+      JAVA_TOOL_OPTIONS: -Djava.io.tmpdir=/app/tmp
+      TMPDIR: /app/tmp
+      GIT_SHA: ${GIT_SHA:-unknown}
+    secrets:
+      - db_password
+    ports:
+      # Host-only: deploy.sh health checks and debugging over an IAP tunnel.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      # create_host_path: false means a missing mount fails the start instead of
+      # silently writing to the VM disk.
+      - type: bind
+        source: /mnt/gcs/de-portal/runtime
+        target: /app/runtime
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/gcs/de-portal/sources/input
+        target: /app/barkr-database-qa/input
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/gcs/de-portal/sources/check
+        target: /app/barkr-database-qa/check
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /var/lib/de-portal/tmp
+        target: /app/tmp
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,sys,urllib.request; sys.exit(0 if json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=5)).get('status') == 'UP' else 1)"]
+      interval: 15s
+      timeout: 10s
+      retries: 4
+      start_period: 120s
+    stop_grace_period: 30s
+    logging: *logging
+
+  cloud-sql-proxy:
+    image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.28.3
+    restart: unless-stopped
+    # Authenticates as the VM's service account (de-portal-vm), which holds
+    # roles/cloudsql.client on the instance in barker-365316.
+    command: ["--address=0.0.0.0", "--port=5432", "--structured-logs", "${CLOUD_SQL_CONNECTION_NAME:?}"]
+    logging: *logging
+
+  caddy:
+    image: caddy:2.11.9
+    restart: unless-stopped
+    depends_on:
+      - portal
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      PORTAL_HOSTNAME: ${PORTAL_HOSTNAME:?}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates; re-issued automatically if the VM is rebuilt.
+      - caddy_data:/data
+      - caddy_config:/config
+    logging: *logging
+
+secrets:
+  db_password:
+    # Written by deploy.sh from Secret Manager onto tmpfs (/run), mode 0400.
+    file: /run/de-portal/db_password
+
+volumes:
+  caddy_data:
+  caddy_config:
