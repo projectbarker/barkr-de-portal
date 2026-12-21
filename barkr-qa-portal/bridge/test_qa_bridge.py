@@ -43,6 +43,7 @@ def test_sot_blocks_invalid_uuid_and_retains_rule_snapshot(tmp_path):
     assert evidence["summary"]["checks_executed"] > 0
     assert any(issue["rule_id"] == "SOT-VALUE" and issue["column_name"].lower() == "id" for issue in evidence["issues"])
     assert not any(event.get("name") == "qa" and event.get("status") == "RUNNING" for event in events)
+    assert not (tmp_path / "reports/sot_gate.json").exists(), "a failed SOT check is never reusable"
 
 
 def test_nonmatching_assets_cannot_produce_an_empty_pass(tmp_path):
@@ -269,3 +270,86 @@ def test_local_qa_uses_only_selected_rows_after_validating_the_complete_file(tmp
     assert checked == [data[2]["ID"]]
     assert events[-1]["counts"]["records"] == 1
     assert json.loads((tmp_path / "reports/sot_report.json").read_text())["records"] == 3
+
+
+def stopped_after_sot(tmp_path, monkeypatch, mode, name):
+    """Run SOT for real, then stop the run in the next stage as an unreachable database would."""
+    monkeypatch.syspath_prepend(str(ROOT))
+    monkeypatch.syspath_prepend(str(ROOT / "barkr-database-qa"))
+    monkeypatch.chdir(tmp_path)
+    for variable in ("QA_SOURCE_MODE", "PGCONNECT_TIMEOUT", "PGOPTIONS"):
+        monkeypatch.setenv(variable, "")
+    from src import database, file_qa_engine
+    from pushing_data_to_db import general_loader_script
+    spec = importlib.util.spec_from_file_location(name, BRIDGE)
+    bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
+    events = []
+    monkeypatch.setattr(bridge, "emit", lambda kind, **data: events.append({"type": kind, **data}))
+    monkeypatch.setattr(database, "load_config", lambda *a: SimpleNamespace(host="offline", port=5432, dbname="fixture", user="u", password="hidden"))
+    source = tmp_path / "watch.json"
+    source.write_text((ROOT / "sot_checker/examples/watch_valid.json").read_text(), encoding="utf-8")
+    args = SimpleNamespace(project=str(ROOT / "barkr-database-qa"), output=str(tmp_path / "artifacts"), file=str(source),
+                           asset="watch", mode=mode, limit=None, balanced=False, run_id="RUN-RESUME")
+    def unreachable(*unused, **ignored):
+        raise RuntimeError("connection refused")
+    with monkeypatch.context() as first_attempt:
+        first_attempt.setattr(general_loader_script, "run_loader", unreachable)
+        first_attempt.setattr(file_qa_engine, "run_file_qa", unreachable)
+        with pytest.raises(RuntimeError):
+            bridge.run(args)
+    return bridge, args, events
+
+
+@pytest.mark.parametrize("mode, resume_from", [("check", "push"), ("check", "qa"), ("input", "qa")])
+def test_resume_reuses_the_saved_sot_pass_and_continues_at_the_stopped_stage(tmp_path, monkeypatch, mode, resume_from):
+    bridge, args, events = stopped_after_sot(tmp_path, monkeypatch, mode, f"qa_bridge_resume_{mode}_{resume_from}")
+    output = Path(args.output)
+    saved = json.loads((output / "sot_gate.json").read_text())
+    assert (saved["status"], saved["run_id"], saved["mode"]) == ("PASS", "RUN-RESUME", mode)
+    assert not {"issues", "review_records", "original_issues"} & set(saved["report"])
+    (output / "execution_failure.csv").write_text("run_id,status,error_reason\nRUN-RESUME,FAILED,connection refused\n", encoding="utf-8")
+    from src import database, db_verifier
+    from pushing_data_to_db import general_loader_script
+    calls = []
+    events.clear()
+    monkeypatch.setattr(bridge, "sot_gate", lambda *a: pytest.fail("SOT validation ran again"))
+    monkeypatch.setattr(general_loader_script, "run_loader", lambda asset, path: calls.append("load") or 0)
+    monkeypatch.setattr(database, "connect", lambda *a: calls.append("connect") or SimpleNamespace(
+        info=SimpleNamespace(dbname="fixture"), set_session=lambda **settings: None, rollback=lambda: None, close=lambda: None))
+    monkeypatch.setattr(db_verifier, "verify_batches", lambda conn, batches: calls.append("verify") or SimpleNamespace(
+        rows=[{"status": "PASS"}], queries=[], records_found=1, missing_records=0))
+    bridge.run(SimpleNamespace(**vars(args), resume_from=resume_from))
+    expected = {"push": ["load", "connect", "verify"], "qa": ["connect", "verify"]}[resume_from] if mode == "check" else []
+    assert calls == expected
+    assert not any(e["type"] == "stage" and e["name"] == "sot" for e in events)
+    assert events[-1]["type"] == "result" and events[-1]["status"] == "PASSED"
+    assert not (output / "execution_failure.csv").exists()
+    assert json.loads((output / "evidence.json").read_text())["sot_report"]["status"] == "PASS"
+    with (output / "run_summary.csv").open(encoding="utf-8-sig", newline="") as handle:
+        assert next(csv.DictReader(handle))["status"] == "PASSED"
+
+
+def test_resume_refuses_a_changed_source_and_stops_offering_the_stale_sot_result(tmp_path, monkeypatch):
+    bridge, args, _ = stopped_after_sot(tmp_path, monkeypatch, "check", "qa_bridge_resume_changed")
+    from pushing_data_to_db import general_loader_script
+    data = json.loads(Path(args.file).read_text())
+    Path(args.file).write_text(json.dumps([{**data[0], "ID": "bc161bc2-57b3-4fc9-ad89-91de03e803d8"}]), encoding="utf-8")
+    monkeypatch.setattr(general_loader_script, "run_loader", lambda *a: pytest.fail("Records were loaded without a matching SOT pass"))
+    with pytest.raises(ValueError, match="changed after this run's SOT validation"):
+        bridge.run(SimpleNamespace(**vars(args), resume_from="push"))
+    assert not (Path(args.output) / "sot_gate.json").exists()
+
+
+@pytest.mark.parametrize("mode, resume_from", [("load", "push"), ("database", "qa"), ("input", "push")])
+def test_only_stages_after_a_sot_pass_can_be_resumed(tmp_path, monkeypatch, mode, resume_from):
+    monkeypatch.chdir(tmp_path)
+    for variable in ("QA_SOURCE_MODE", "PGCONNECT_TIMEOUT", "PGOPTIONS"):
+        monkeypatch.setenv(variable, "")
+    spec = importlib.util.spec_from_file_location(f"qa_bridge_no_resume_{mode}", BRIDGE)
+    bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
+    events = []
+    monkeypatch.setattr(bridge, "emit", lambda kind, **data: events.append({"type": kind, **data}))
+    with pytest.raises(ValueError, match="cannot be resumed"):
+        bridge.run(SimpleNamespace(project=str(ROOT / "barkr-database-qa"), output=str(tmp_path / "artifacts"), file=None,
+                                   asset="watch", mode=mode, limit=None, balanced=False, run_id="RUN-X", resume_from=resume_from))
+    assert events == []

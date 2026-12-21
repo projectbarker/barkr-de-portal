@@ -14,7 +14,7 @@ DETAIL_FIELDS = ["stage", "status", "severity", "record_id", "asset_type", "colu
                  "category", "actual_type", "record_number", "record_index", "table_name"]
 GROUP_FIELDS = ["stage", "status", "severity", "failure_type", "column_name", "affected_records", "finding_count",
                 "expected_value", "example_actual_values", "example_record_ids", "example_failure", "suggested_action", "rule_source"]
-SOURCES = [("load_results.csv", "DATABASE_LOAD"), ("sot_findings.csv", "SOT"), ("sot_warnings.csv", "SOT"), ("database_qa.csv", "DATABASE_QA"),
+SOURCES = [("load_results.csv", "DATABASE_LOAD"), ("sot_findings.csv", "SOT"), ("sot_ignored.csv", "SOT"), ("sot_warnings.csv", "SOT"), ("database_qa.csv", "DATABASE_QA"),
            ("qa_findings.csv", "JSON_QA"), ("execution_failure.csv", "EXECUTION")]
 
 

@@ -18,7 +18,7 @@ public class PortalController {
     public PortalController(QaService service) { this.service = service; }
     @GetMapping("/health") public ObjectNode health() { return service.health(); }
     @GetMapping("/runs") public List<ObjectNode> runs() { return service.listRuns(); }
-    @GetMapping("/runs/{id}") public ObjectNode run(@PathVariable String id) { return service.getRun(id); }
+    @GetMapping("/runs/{id}") public ObjectNode run(@PathVariable String id) { return service.runDetails(id); }
     @GetMapping("/sources") public List<ObjectNode> sources(@RequestParam(defaultValue = "input") String mode) throws IOException { return service.sources(mode); }
     @GetMapping("/configuration") public ObjectNode configuration() throws IOException { return service.configuration(); }
     @PostMapping(value = "/runs", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -41,6 +41,12 @@ public class PortalController {
     @DeleteMapping("/listings/preview/{id}") @ResponseStatus(HttpStatus.NO_CONTENT)
     public void removeListingPreview(@PathVariable String id) throws IOException { service.removeListingPreview(id); }
     @PostMapping("/runs/{id}/cancel") public ObjectNode cancel(@PathVariable String id) { return service.cancel(id); }
+    /** A new run of the same source and scope, from the first stage. Saved corrections are rerun from QA Review instead. */
+    @PostMapping("/runs/{id}/restart") @ResponseStatus(HttpStatus.ACCEPTED)
+    public ObjectNode restart(@PathVariable String id) throws IOException { return service.replay(id, null, 0); }
+    /** Continue a stopped run in place from the stage where it stopped. */
+    @PostMapping("/runs/{id}/resume") @ResponseStatus(HttpStatus.ACCEPTED)
+    public ObjectNode resume(@PathVariable String id) throws IOException { return service.resume(id); }
     @GetMapping("/reports") public List<ObjectNode> reports() throws IOException { return service.reports(); }
     @GetMapping("/reports/{id}/preview") public ObjectNode preview(@PathVariable String id, @RequestParam(defaultValue = "0") int page, @RequestParam(defaultValue = "false") boolean ignored) throws IOException { return ignored ? service.preview(id, page, true) : service.preview(id, page); }
     @PutMapping("/reports/{id}/findings/{row}/ignore") public ObjectNode ignore(@PathVariable String id, @PathVariable int row, @RequestBody com.fasterxml.jackson.databind.JsonNode request) throws IOException { return service.ignoreFinding(id, row, request); }

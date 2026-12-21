@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -19,8 +20,15 @@ def file_hash(path):
 
 
 def normalized(value):
+    return _normalized_text(str(value))
+
+
+@lru_cache(maxsize=4096)
+def _normalized_text(value):
+    # Millions of findings reuse the same column names. Cache names only,
+    # with a bound, rather than walking their characters for every lookup.
     from src.file_source import _normalize_column_name
-    return _normalize_column_name(str(value))
+    return _normalize_column_name(value)
 
 
 def records(payload, stem, mode):
@@ -116,10 +124,24 @@ def resolve_field(record, field, mode):
     return pointer, current, False
 
 
-def build_records(contexts, failed_rows, evidence, mode, asset, limit):
+def iter_records(contexts, failed_rows, evidence, mode, asset, limit):
     """Full source rows with explicit pass/fail coverage; unknown checks stay neutral."""
     import copy
     from collections import deque
+    if mode == "database":
+        grouped = {}
+        for index, check in enumerate(evidence.get("rows", [])):
+            identifier = str(check.get("json_id") or "Unresolved")
+            group = grouped.setdefault(identifier, {"id": "database-" + hashlib.sha256(identifier.encode()).hexdigest()[:24], "recordId": identifier, "rowNumber": len(grouped) + 1, "table": "Database", "status": "PASSED", "failedCount": 0, "passedCount": 0, "fields": []})
+            status = "PASSED" if str(check.get("status")).upper() in {"PASS", "PASSED"} else "FAILED"
+            group["fields"].append({"id": f"database-{index}", "recordId": identifier, "table": check.get("table", ""), "field": check.get("field") or check.get("column") or "Record",
+                                    "originalValue": None, "actualValue": check.get("actual_value", check.get("actual")), "expectedValue": check.get("expected_value", check.get("expected")),
+                                    "reason": str(check.get("reason") or check.get("message") or "") if status == "FAILED" else "", "checks": [], "editable": False, "editReason": "Database-only finding", "pointer": None, "originalMissing": False, "status": status})
+            group["failedCount" if status == "FAILED" else "passedCount"] += 1
+            if status == "FAILED":
+                group["status"] = "FAILED"
+        yield from grouped.values()
+        return
     by_pointer = {json.dumps(row["pointer"]): row for row in failed_rows if row["pointer"] is not None}
     attached = set()
     trace = evidence.get("review_records")
@@ -145,7 +167,6 @@ def build_records(contexts, failed_rows, evidence, mode, asset, limit):
         else:
             unresolved_by_id.setdefault((finding["table"].casefold() if mode == "input" else "", str(finding["recordId"])), []).append(finding)
     remaining = limit
-    result = []
     for number, (table, path, record) in enumerate(contexts, 1):
         identifier = record_id(record)
         values = {normalized(key): value for key, value in record.items()}
@@ -173,8 +194,10 @@ def build_records(contexts, failed_rows, evidence, mode, asset, limit):
         passed = {}
         derived = []
         for check in related:
-            resolved = resolve_field(record, check.get("field"), mode)
             if str(check.get("status")).upper() in {"PASS", "PASSED"}:
+                # Failed checks already have their source pointers in failed_rows.
+                # Resolve only the passing checks used for positive coverage here.
+                resolved = resolve_field(record, check.get("field"), mode)
                 if resolved is not None:
                     passed[json.dumps(path + resolved[0])] = check
                 elif check.get("field"):
@@ -215,27 +238,17 @@ def build_records(contexts, failed_rows, evidence, mode, asset, limit):
                            "reason": "", "checks": [], "editable": False, "editReason": "", "pointer": None, "originalMissing": False, "status": "PASSED"})
         failed = sum(field["status"] == "FAILED" for field in fields)
         passed_count = sum(field["status"] == "PASSED" for field in fields)
-        result.append({"id": hashlib.sha256(json.dumps(path).encode()).hexdigest()[:24], "recordId": str(identifier or f"Row {number}"), "rowNumber": number,
-                       "table": table, "status": "FAILED" if failed else "PASSED" if passed_count else "NOT_CHECKED", "failedCount": failed, "passedCount": passed_count, "fields": fields})
+        yield {"id": hashlib.sha256(json.dumps(path).encode()).hexdigest()[:24], "recordId": str(identifier or f"Row {number}"), "rowNumber": number,
+               "table": table, "status": "FAILED" if failed else "PASSED" if passed_count else "NOT_CHECKED", "failedCount": failed, "passedCount": passed_count, "fields": fields}
     for finding in failed_rows:
         if finding["id"] not in attached:
             field = copy.deepcopy(finding)
             field["status"] = "FAILED"
-            result.append({"id": "unresolved-" + finding["id"], "recordId": finding["recordId"], "rowNumber": None, "table": finding["table"], "status": "FAILED", "failedCount": 1, "passedCount": 0, "fields": [field]})
-    if mode == "database":
-        grouped = {}
-        for index, check in enumerate(evidence.get("rows", [])):
-            identifier = str(check.get("json_id") or "Unresolved")
-            group = grouped.setdefault(identifier, {"id": "database-" + hashlib.sha256(identifier.encode()).hexdigest()[:24], "recordId": identifier, "rowNumber": len(grouped) + 1, "table": "Database", "status": "PASSED", "failedCount": 0, "passedCount": 0, "fields": []})
-            status = "PASSED" if str(check.get("status")).upper() in {"PASS", "PASSED"} else "FAILED"
-            group["fields"].append({"id": f"database-{index}", "recordId": identifier, "table": check.get("table", ""), "field": check.get("field") or check.get("column") or "Record",
-                                    "originalValue": None, "actualValue": check.get("actual_value", check.get("actual")), "expectedValue": check.get("expected_value", check.get("expected")),
-                                    "reason": str(check.get("reason") or check.get("message") or "") if status == "FAILED" else "", "checks": [], "editable": False, "editReason": "Database-only finding", "pointer": None, "originalMissing": False, "status": status})
-            group["failedCount" if status == "FAILED" else "passedCount"] += 1
-            if status == "FAILED":
-                group["status"] = "FAILED"
-        return list(grouped.values())
-    return result
+            yield {"id": "unresolved-" + finding["id"], "recordId": finding["recordId"], "rowNumber": None, "table": finding["table"], "status": "FAILED", "failedCount": 1, "passedCount": 0, "fields": [field]}
+
+
+def build_records(contexts, failed_rows, evidence, mode, asset, limit):
+    return list(iter_records(contexts, failed_rows, evidence, mode, asset, limit))
 
 
 def original_findings(path):
@@ -300,7 +313,7 @@ def attach_native_origins(failures, contexts, evidence):
                 candidates[0]["native_key"], candidates[0]["native_issue"] = finding["problematic_key"], finding["issue"]
 
 
-def prepare(source, evidence, mode, output, asset="all", limit=None):
+def prepare(source, evidence, mode, output, asset="all", limit=None, *, stream=False):
     data = json.loads(Path(evidence).read_text(encoding="utf-8")) if Path(evidence).is_file() else {}
     findings = data.get("issues", data.get("rows", []))
     failures = [row for row in findings if str(row.get("status", "")).upper() not in {"PASS", "PASSED"}]
@@ -343,12 +356,42 @@ def prepare(source, evidence, mode, output, asset="all", limit=None):
         rows.append(row)
         if editable:
             by_pointer[identity] = row
-    result = {"formatVersion": 3, "sourceHash": file_hash(source) if source is not None else None, "findingCount": len(failures), "rows": rows,
-              "records": build_records(contexts, rows, data, mode, asset, limit)}
+    result = {"formatVersion": 3, "sourceHash": file_hash(source) if source is not None else None, "findingCount": len(failures), "rows": rows}
+    if not stream:
+        result["records"] = build_records(contexts, rows, data, mode, asset, limit)
     target = Path(output)
     temporary = target.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(result, ensure_ascii=False, default=str), encoding="utf-8")
-    os.replace(temporary, target)
+    try:
+        with temporary.open("w", encoding="utf-8", buffering=1024 * 1024) as handle:
+            if stream:
+                # Keep one expanded source row in memory, rather than millions
+                # of field dictionaries plus a second giant serialized string.
+                handle.write("{")
+                for key, value in result.items():
+                    json.dump(key, handle); handle.write(":")
+                    if key == "rows":
+                        handle.write("[")
+                        separator = ""
+                        for row in value:
+                            handle.write(separator)
+                            handle.write(json.dumps(row, ensure_ascii=False, default=str, separators=(",", ":")))
+                            separator = ","
+                        handle.write("]")
+                    else:
+                        json.dump(value, handle, ensure_ascii=False, default=str, separators=(",", ":"))
+                    handle.write(",")
+                handle.write('"records":[')
+                separator = ""
+                for record in iter_records(contexts, rows, data, mode, asset, limit):
+                    handle.write(separator)
+                    handle.write(json.dumps(record, ensure_ascii=False, default=str, separators=(",", ":")))
+                    separator = ","
+                handle.write("]}")
+            else:
+                json.dump(result, handle, ensure_ascii=False, default=str)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
     return result
 
 
@@ -436,7 +479,7 @@ def main():
     sys.path.insert(0, str(Path(args.project).resolve()))
     try:
         if args.action == "prepare":
-            result = prepare(args.source, args.evidence, args.mode, args.output, args.asset, args.limit)
+            result = prepare(args.source, args.evidence, args.mode, args.output, args.asset, args.limit, stream=True)
         elif args.action == "origins":
             result = prepare_origins(args.source, args.evidence, args.mode, args.output)
         else:

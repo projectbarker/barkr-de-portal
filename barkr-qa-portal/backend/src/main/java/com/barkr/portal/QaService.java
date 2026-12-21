@@ -27,6 +27,8 @@ import java.util.stream.Stream;
 public class QaService {
     static final Set<String> ASSETS = Set.of("all", "artwork", "watch", "card", "jewelry", "jet", "car", "memorabilia", "gpu");
     static final Set<String> TERMINAL = Set.of("PASSED", "FAILED", "WARNING", "CANCELLED");
+    /** The bridge's saved SOT pass; only a run that has one can skip SOT validation when it resumes. */
+    static final String SOT_RESULT = "sot_gate.json";
     private final Path project, runtime, bridge;
     private final String python;
     private final long timeout;
@@ -97,10 +99,106 @@ public class QaService {
 
     public synchronized List<ObjectNode> listRuns() {
         return runs.values().stream().sorted(Comparator.comparing((ObjectNode r) -> r.path("startedAt").asText()).reversed())
-                .map(r -> { ObjectNode copy = r.deepCopy(); copy.remove("logs"); return copy; }).toList();
+                .map(r -> { ObjectNode copy = runDetails(r.path("id").asText()); copy.remove("logs"); return copy; }).toList();
     }
 
     public synchronized ObjectNode getRun(String id) { return requireRun(id).deepCopy(); }
+
+    /** Failed and cancelled runs say whether, and where, they can resume. */
+    public synchronized ObjectNode runDetails(String id) {
+        ObjectNode run = getRun(id);
+        if (stopped(run)) {
+            ResumePoint point = resumePoint(run);
+            ObjectNode resume = run.putObject("resume").put("available", point.stage() != null);
+            if (point.stage() != null) resume.put("stage", point.stage()).put("label", stageLabel(run, point.stage()));
+            else resume.put("reason", point.reason());
+        }
+        return run;
+    }
+
+    /** Both failed checks and interrupted execution can be retried from a valid checkpoint. */
+    static boolean stopped(JsonNode run) {
+        String status = run.path("status").asText();
+        return status.equals("CANCELLED") || status.equals("FAILED");
+    }
+
+    private record ResumePoint(String stage, String reason) {
+        static ResumePoint unavailable(String reason) { return new ResumePoint(null, reason); }
+    }
+
+    /** Resuming keeps only a completed SOT validation; every later stage runs again in the same run. */
+    private ResumePoint resumePoint(ObjectNode run) {
+        String id = run.path("id").asText(), mode = run.path("mode").asText();
+        if (!stopped(run)) return ResumePoint.unavailable("Only a failed or cancelled run can be resumed.");
+        if (mode.equals("load")) return ResumePoint.unavailable("Direct loading has no finished stage to keep. Rerun it from the start; records that were already loaded are skipped.");
+        if (!Set.of("check", "input").contains(mode)) return ResumePoint.unavailable("Database QA has no finished stage to keep. Rerun it from the start.");
+        Map<String, String> stages = new HashMap<>();
+        for (JsonNode stage : run.path("stages")) stages.put(stage.path("id").asText(), stage.path("status").asText());
+        if (!Set.of("PASSED", "WARNING").contains(stages.getOrDefault("sot", ""))) return ResumePoint.unavailable("SOT validation did not finish in this run, so there is nothing to keep. Rerun it from the start.");
+        Path dir = runtime.resolve(id);
+        if (!Files.isRegularFile(dir.resolve("artifacts").resolve(SOT_RESULT), LinkOption.NOFOLLOW_LINKS))
+            return ResumePoint.unavailable("This run has no reusable SOT result: it started before resuming was available, or its source or SOT rules changed. Rerun it from the start.");
+        try { if (retainedInput(id) == null) return ResumePoint.unavailable("The retained source file is unavailable."); }
+        catch (IOException unreadable) { return ResumePoint.unavailable("The retained source file could not be read."); }
+        if (Files.exists(dir.resolve("review/draft.json"))) return ResumePoint.unavailable("This run has saved corrections. Rerun it from QA Review to check them.");
+        return new ResumePoint(mode.equals("check") && !stages.getOrDefault("push", "").equals("PASSED") ? "push" : "qa", null);
+    }
+
+    private static String stageLabel(JsonNode run, String stageId) {
+        for (JsonNode stage : run.path("stages")) if (stage.path("id").asText().equals(stageId)) return stage.path("label").asText(stageId);
+        return stageId;
+    }
+
+    private Path retainedInput(String id) throws IOException {
+        Path directory = runtime.resolve(id).resolve("input");
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) return null;
+        try (Stream<Path> paths = Files.list(directory)) {
+            return paths.filter(p -> p.toString().toLowerCase(Locale.ROOT).endsWith(".json") && Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)).findFirst().orElse(null);
+        }
+    }
+
+    /**
+     * Continue a stopped run in place: SOT validation is reused (the bridge first proves its source, rules and checker
+     * are unchanged) and every stage from the stopped one runs again. The loader skips JSON IDs that are already loaded.
+     */
+    @org.springframework.security.access.prepost.PreAuthorize("@pipelineAccess.mayRun(@qaService.getRun(#id).path('mode').asText(), authentication)")
+    public synchronized ObjectNode resume(String id) throws IOException {
+        ObjectNode run = requireRun(id);
+        if (!TERMINAL.contains(run.path("status").asText())) throw error(HttpStatus.CONFLICT, "This run is still active.");
+        ResumePoint point = resumePoint(run);
+        if (point.stage() == null) throw error(HttpStatus.CONFLICT, point.reason());
+        if (activeId != null) throw error(HttpStatus.CONFLICT, "Another QA run is active. Wait for it to finish or cancel it.");
+        if (!Files.isRegularFile(project.resolve("main.py")) || !Files.isRegularFile(bridge)) throw error(HttpStatus.SERVICE_UNAVAILABLE, "The QA engine or bridge could not be found. Check server configuration.");
+        Path input = retainedInput(id);
+        // A review built from the stopped attempt would describe results this attempt replaces.
+        Path review = runtime.resolve(id).resolve("review");
+        for (String name : List.of("index.json", "legacy-origins-v1.json")) Files.deleteIfExists(review.resolve(name));
+        String now = Instant.now().toString(), label = stageLabel(run, point.stage());
+        ObjectNode resumed = run.deepCopy();
+        ObjectNode attempt = resumed.withArray("resumes").addObject().put("at", now).put("stage", point.stage())
+                .put("previousStatus", run.path("status").asText());
+        if (run.hasNonNull("completedAt")) attempt.put("previousCompletedAt", run.path("completedAt").asText());
+        if (run.hasNonNull("error")) attempt.put("previousError", run.path("error").asText());
+        boolean reached = false;
+        for (JsonNode node : resumed.withArray("stages")) {
+            ObjectNode stage = (ObjectNode) node;
+            reached |= stage.path("id").asText().equals(point.stage());
+            // Record selection is repeated from the retained source, so validation runs again too.
+            if (reached || stage.path("id").asText().equals("validation")) { stage.put("status", "PENDING"); stage.remove("message"); }
+        }
+        resumed.remove(List.of("error", "completedAt", "recoveredFromReports"));
+        resumed.put("status", "QUEUED").put("resumedAt", now).put("listingCountKnown", false);
+        resumed.set("counts", json.createObjectNode().put("records", 0).put("checks", 0).put("passed", 0).put("failed", 0).put("warnings", 0));
+        log(resumed, "Resuming from " + label + " after the earlier attempt " + (run.path("status").asText().equals("CANCELLED") ? "was cancelled" : "stopped")
+                + ". SOT validation is reused only if the source file, SOT rules and checker are unchanged" + (point.stage().equals("push") ? "; records that are already loaded are skipped." : "."));
+        persist(resumed); // If the new state cannot be saved, the stopped run stays as it was.
+        runs.put(id, resumed);
+        activeId = id;
+        Integer limit = resumed.has("limit") ? resumed.path("limit").asInt() : null;
+        boolean balanced = resumed.path("balanced").asBoolean();
+        executor.submit(() -> execute(id, input, limit, balanced, point.stage()));
+        return resumed.deepCopy();
+    }
 
     synchronized Path runDirectory(String id) { requireRun(id); return runtime.resolve(id); }
     String pythonCommand() { return python; }
@@ -138,8 +236,24 @@ public class QaService {
                 if (!selected.isEmpty()) { ObjectNode snapshot = json.createObjectNode(); snapshot.set("records", json.valueToTree(selected.values())); json.writeValue(selection.toFile(), snapshot); }
             }
         }
+        IssueIgnoreStore.Snapshot accepted = ignoredIssues(id);
+        Path acceptedSnapshot = accepted.ignored().isEmpty() ? null : new NativeQaReport(json).acceptedJson(
+                runtime.resolve(id).resolve("artifacts/sot_report_original_issues.json"), accepted.ignored());
         ObjectNode created = create(mode, parent.path("asset").asText(), null, input == null ? null : new PathUpload(input), parent.has("limit") ? parent.path("limit").asInt() : null, parent.path("balanced").asBoolean());
         ObjectNode child = requireRun(created.path("id").asText());
+        if (acceptedSnapshot != null) {
+            try {
+                Path review = runtime.resolve(child.path("id").asText()).resolve("review");
+                Files.createDirectories(review);
+                Files.copy(acceptedSnapshot, review.resolve("inherited-ignores.json"));
+            } catch (IOException failure) {
+                fail(child, "Unable to retain the accepted findings for this rerun.");
+                persist(child);
+                throw failure;
+            }
+            child.put("inheritedIgnoreCount", accepted.ignored().size()).put("parentIgnoreVersion", accepted.version());
+            log(child, "Carrying forward " + accepted.ignored().size() + " accepted finding groups from " + id + "; other findings remain active.");
+        }
         if (parent.has("selectedRows")) {
             child.set("selectedRows", parent.path("selectedRows").deepCopy());
             json.writeValue(runtime.resolve(child.path("id").asText()).resolve("listing_rows.json").toFile(), child.path("selectedRows"));
@@ -284,7 +398,7 @@ public class QaService {
         persist(run);
         activeId = id;
         Path chosenInput = input;
-        executor.submit(() -> execute(id, chosenInput, limit, balanced));
+        executor.submit(() -> execute(id, chosenInput, limit, balanced, null));
         return run.deepCopy();
     }
 
@@ -325,7 +439,7 @@ public class QaService {
         return base;
     }
 
-    private void execute(String id, Path input, Integer limit, boolean balanced) {
+    private void execute(String id, Path input, Integer limit, boolean balanced, String resumeFrom) {
         ScheduledFuture<?> deadline = null;
         try {
             List<String> args;
@@ -339,6 +453,8 @@ public class QaService {
                 if (run.has("selectedRows")) args.addAll(List.of("--listing-rows-file", runtime.resolve(id).resolve("listing_rows.json").toString()));
                 if (balanced) args.add("--balanced");
                 if (run.path("replaySelection").asBoolean()) args.addAll(List.of("--selection-file", runtime.resolve(id).resolve("selection.json").toString()));
+                if (run.has("inheritedIgnoreCount")) args.addAll(List.of("--accepted-findings-file", runtime.resolve(id).resolve("review/inherited-ignores.json").toString()));
+                if (resumeFrom != null) args.addAll(List.of("--resume-from", resumeFrom));
                 ProcessBuilder builder = new ProcessBuilder(args).directory(project.toFile()).redirectErrorStream(true);
                 builder.environment().put("PYTHONIOENCODING", "utf-8");
                 builder.environment().put("BARKR_ENV_OVERRIDE", "1");
@@ -388,10 +504,14 @@ public class QaService {
                 }
                 run.put("listingCountKnown", true);
             }
-            case "error" -> fail(run, event.path("message").asText("QA execution failed."));
+            case "error" -> {
+                persistAppliedIgnores(id);
+                fail(run, event.path("message").asText("QA execution failed."));
+            }
             case "result" -> {
                 String status = event.path("status").asText();
                 if (!Set.of("PASSED", "FAILED", "WARNING").contains(status)) throw new IOException("Invalid result from QA adapter");
+                persistAppliedIgnores(id);
                 run.put("status", status).put("completedAt", Instant.now().toString());
                 if (event.hasNonNull("error")) run.put("error", event.path("error").asText());
                 run.set("counts", event.path("counts"));
@@ -402,6 +522,22 @@ public class QaService {
         }
         refreshDatabaseLabel(run);
         persistQuietly(run);
+    }
+
+    private void persistAppliedIgnores(String id) throws IOException {
+        if (!requireRun(id).has("inheritedIgnoreCount")) return;
+        Path applied = runtime.resolve(id).resolve("artifacts/applied_ignores.json");
+        if (!Files.isRegularFile(applied)) return;
+        JsonNode entries = json.readTree(applied.toFile());
+        if (!entries.isArray()) throw new IOException("Invalid inherited review decisions.");
+        Path source = runtime.resolve(id).resolve("artifacts/sot_report_original_issues.json");
+        String version = new NativeQaReport(json).version(source);
+        Map<String, List<String>> columns = new LinkedHashMap<>();
+        for (JsonNode entry : entries) {
+            if (!entry.path("problematic_key").isTextual() || !entry.path("issue").isTextual()) throw new IOException("Invalid inherited review decision.");
+            columns.computeIfAbsent(entry.path("problematic_key").asText(), unused -> new ArrayList<>()).add(entry.path("issue").asText());
+        }
+        for (var column : columns.entrySet()) issueIgnores.setColumn(id, version, column.getKey(), column.getValue(), true);
     }
 
     private void log(ObjectNode run, String message) {
@@ -542,12 +678,20 @@ public class QaService {
                 Path presentation = new NativeQaReport(json).spreadsheetCsv(nativeJson, artifacts.getParent().resolve("portal_reports"));
                 ObjectNode item = report(presentation, run.path("id").asText(), run.path("filename").asText(), "QA JSON report",
                         run.path("status").asText(), run.path("asset").asText(), false);
-                item.put("name", reportFilename(run, "detailed_report.csv"));
+                item.put("name", reportFilename(run, "sot_report.csv"));
                 reportNames.put(item.path("id").asText(), item.path("name").asText());
                 nativeReportSources.put(item.path("id").asText(), nativeJson);
                 reportJsonSources.put(item.path("id").asText(), nativeJson);
                 item.put("hasJson", true);
                 result.add(item);
+                // SOT review decisions apply only to SOT. Later failures must remain accessible.
+                for (String name : List.of("database_qa.csv", "qa_findings.csv", "execution_failure.csv")) {
+                    Path stageReport = artifacts.resolve(name);
+                    if (Files.isRegularFile(stageReport) && !Files.isSymbolicLink(stageReport)) {
+                        result.add(report(stageReport, run.path("id").asText(), run.path("filename").asText(),
+                                stageReportType(name), run.path("status").asText(), run.path("asset").asText(), false));
+                    }
+                }
             }
             try (Stream<Path> files = Files.list(artifacts)) {
                 for (Path path : files.filter(p -> Files.isRegularFile(p) && !Files.isSymbolicLink(p)
@@ -568,13 +712,22 @@ public class QaService {
         return result;
     }
 
+    private static String stageReportType(String name) {
+        return switch (name) {
+            case "database_qa.csv" -> "Database QA results";
+            case "qa_findings.csv" -> "JSON QA results";
+            case "execution_failure.csv" -> "Execution failure";
+            default -> "";
+        };
+    }
+
     private ObjectNode report(Path path, String runId, String source, String type, String status, String asset, boolean legacy) throws IOException {
         String id = digest(path.toAbsolutePath().normalize().toString());
         reportPaths.put(id, path);
         String name = legacy ? path.getFileName().toString() : reportFilename(requireRun(runId), path.getFileName().toString());
         reportNames.put(id, name);
         Path evidence = path.resolveSibling("evidence.json");
-        boolean hasJson = path.getFileName().toString().equals("detailed_report.csv") && Files.isRegularFile(evidence) && !Files.isSymbolicLink(evidence);
+        boolean hasJson = Set.of("detailed_report.csv", "database_qa.csv", "qa_findings.csv").contains(path.getFileName().toString()) && Files.isRegularFile(evidence) && !Files.isSymbolicLink(evidence);
         if (hasJson) reportJsonSources.put(id, evidence);
         return json.createObjectNode().put("id", id).put("name", name).put("runId", runId).put("source", source).put("type", type)
                 .put("status", status).put("asset", asset).put("bytes", Files.size(path)).put("createdAt", Files.getLastModifiedTime(path).toInstant().toString()).put("legacy", legacy).put("hasJson", hasJson);
@@ -608,6 +761,7 @@ public class QaService {
         }
         ObjectNode result = json.createObjectNode();
         String requestedName = path.getFileName().toString();
+        if (!stageReportType(requestedName).isEmpty()) return stageReportPreview(path);
         if (requestedName.equals("run_summary.csv")) result.put("kind", "pipeline_summary");
         if (requestedName.equals("detailed_report.csv")) result.put("kind", "detailed_report");
         Path failureSummary = path.resolveSibling("sot_failure_summary.csv");
@@ -642,6 +796,38 @@ public class QaService {
             }
         }
         return result;
+    }
+
+    private ObjectNode stageReportPreview(Path path) throws IOException {
+        ObjectNode result = json.createObjectNode().put("kind", "stage_findings")
+                .put("title", stageReportType(path.getFileName().toString()));
+        ArrayNode columns = result.putArray("columns"), rows = result.putArray("rows");
+        List<ArrayNode> failures = new ArrayList<>(), passed = new ArrayList<>();
+        int total = 0, findings = 0;
+        try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8);
+             CSVParser parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).get().parse(reader)) {
+            List<String> sourceHeaders = parser.getHeaderNames();
+            List<String> headers = new ArrayList<>(sourceHeaders);
+            if (headers.remove("status")) headers.add(0, "status");
+            headers.stream().limit(100).forEach(h -> columns.add(h.replace("\uFEFF", "")));
+            for (CSVRecord record : parser) {
+                total++;
+                boolean failure = !record.isMapped("status") || !record.get("status").equalsIgnoreCase("PASS");
+                if (failure) findings++;
+                List<ArrayNode> destination = failure ? failures : passed;
+                if (destination.size() >= 100) continue;
+                ArrayNode row = json.createArrayNode();
+                for (int i = 0; i < Math.min(headers.size(), 100); i++) {
+                    int sourceIndex = sourceHeaders.indexOf(headers.get(i));
+                    String value = sourceIndex < record.size() ? record.get(sourceIndex) : "";
+                    row.add(value.length() > 2000 ? value.substring(0, 2000) + "…" : value);
+                }
+                destination.add(row);
+            }
+        }
+        for (ArrayNode row : failures) rows.add(row);
+        for (ArrayNode row : passed) { if (rows.size() == 100) break; rows.add(row); }
+        return result.put("totalRows", total).put("findings", findings).put("truncated", total > rows.size());
     }
 
     public ObjectNode affectedIds(String id, int row, int page) throws IOException {
@@ -679,10 +865,15 @@ public class QaService {
         String runId = source.getParent().getParent().getFileName().toString();
         if (!TERMINAL.contains(getRun(runId).path("status").asText())) throw error(HttpStatus.CONFLICT, "Wait for this QA run to finish.");
         if (!request.path("ignored").isBoolean() || !request.path("sourceVersion").isTextual()) throw error(HttpStatus.BAD_REQUEST, "Provide the report version and ignore decision.");
+        NativeQaReport nativeReport = new NativeQaReport(json);
         NativeQaReport.Finding finding;
-        try { finding = new NativeQaReport(json).finding(source, row, request.path("sourceVersion").asText()); }
+        List<String> issues;
+        try {
+            finding = nativeReport.finding(source, row, request.path("sourceVersion").asText());
+            issues = nativeReport.columnIssues(source, finding.problematicKey(), request.path("sourceVersion").asText());
+        }
         catch (IllegalArgumentException ex) { throw error(HttpStatus.CONFLICT, ex.getMessage()); }
-        issueIgnores.set(runId, request.path("sourceVersion").asText(), finding.problematicKey(), finding.issue(), request.path("ignored").asBoolean());
+        issueIgnores.setColumn(runId, request.path("sourceVersion").asText(), finding.problematicKey(), issues, request.path("ignored").asBoolean());
         return preview(reportId, Math.max(0, request.path("page").asInt()), request.path("showIgnored").asBoolean());
     }
 

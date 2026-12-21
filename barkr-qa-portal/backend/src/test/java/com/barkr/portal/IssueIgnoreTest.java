@@ -11,6 +11,20 @@ class IssueIgnoreTest {
     @TempDir Path temporary;
     final ObjectMapper json = new ObjectMapper();
 
+    @Test void columnDecisionSavesAndRestoresAllItsIssuesAsOneVersionWithoutChangingOtherColumns() throws Exception {
+        var store = new IssueIgnoreStore(json, temporary);
+        store.set("RUN-A", "report", "brand", "Missing value", true);
+        store.setColumn("RUN-A", "report", "price", java.util.List.of("Wrong type", "Wrong currency", "Wrong type"), true);
+        var snapshot = store.read("RUN-A", "report");
+        assertEquals(2, snapshot.version()); assertEquals(3, snapshot.ignored().size());
+        store.setColumn("RUN-A", "report", "price", java.util.List.of("Wrong type", "Wrong currency"), true);
+        assertEquals(2, store.read("RUN-A", "report").version());
+        store.setColumn("RUN-A", "report", "price", java.util.List.of("Wrong type", "Wrong currency"), false);
+        assertEquals(Set.of(IssueIgnoreStore.key("brand", "Missing value")), store.read("RUN-A", "report").ignored());
+        assertEquals(3, store.read("RUN-A", "report").version());
+        assertTrue(store.read("RUN-A", "another-report").ignored().isEmpty());
+    }
+
     @Test void decisionsSurviveRestartRemainRunScopedAndCanBeRestored() throws Exception {
         var store = new IssueIgnoreStore(json, temporary);
         store.set("RUN-A", "original", "price", "Wrong type", true);

@@ -110,6 +110,22 @@ class PortalSecurityTest {
         assertTrue(qa.health().path("activeRun").isNull());
         runs.remove(id);
     }
+    @Test void rerunFromStartAndResumeCheckTheStoredModeBeforeAnyRule() throws Exception {
+        String id = "RUN-RESUME-TEST";
+        var state = json.createObjectNode().put("id", id).put("mode", "check").put("status", "FAILED").put("asset", "card");
+        var field = QaService.class.getDeclaredField("runs"); field.setAccessible(true);
+        @SuppressWarnings("unchecked") var runs = (java.util.Map<String, com.fasterxml.jackson.databind.node.ObjectNode>) field.get(org.springframework.test.util.AopTestUtils.getTargetObject(qa));
+        runs.put(id, state);
+        try {
+            Session reviewer = login("reviewer");
+            for (String action : java.util.List.of("restart", "resume"))
+                mvc.perform(post("/api/runs/" + id + "/" + action).session(reviewer.cookie).header("X-CSRF-TOKEN", reviewer.csrf)).andExpect(status().isForbidden());
+            // An administrator passes authorization; this run finished with findings, so there is nothing to resume.
+            Session admin = login("admin");
+            mvc.perform(post("/api/runs/" + id + "/resume").session(admin.cookie).header("X-CSRF-TOKEN", admin.csrf)).andExpect(status().isConflict());
+            assertTrue(qa.health().path("activeRun").isNull());
+        } finally { runs.remove(id); }
+    }
     @Test void roleRevocationAndDisablingApplyToAlreadySignedInSessionsAndLogoutEndsAccess() throws Exception {
         String name = "operator-" + UUID.randomUUID();
         users.create(json.createObjectNode().put("username", name).put("password", password).put("role", "ADMIN"), "admin");

@@ -5,7 +5,22 @@
     @if (run(); as selected) {<status-badge [status]="selected.status"/><a class="button secondary small" [routerLink]="['/runs', selected.id]">View execution<ui-icon name="chevron"/></a>}
     @if (review?.dirty()) {<small class="review-switch-note">Save corrections before switching executions.</small>}
   </section>
-  @if (run(); as selected) {<section class="panel review-page-panel"><qa-review [run]="selected" [reviewRevision]="p.reviewRevision()"/></section>}
+  @if (run(); as selected) {
+    <section class="panel run-artifacts review-reports-panel" aria-label="Run reports">
+      <h3><ui-icon name="folder"/> Run reports</h3>
+      <p class="review-reports-note">Preview the QA report and ignore reviewed columns. Reruns exclude those columns from SOT blocking; when all SOT findings are ignored, the pipeline continues to its remaining stages. Use Show ignored to restore a column.</p>
+      @for (report of reports(); track report.id) {
+        <div class="artifact">
+          <ui-icon name="file"/>
+          <span>{{report.name}}<small>{{p.reportType(report)}} <span class="middot">·</span> {{p.size(report.bytes)}}</small></span>
+          <button type="button" class="button secondary small" (click)="p.showPreview(report)" [disabled]="p.previewLoading()" [attr.aria-label]="'Preview ' + report.name"><ui-icon name="eye"/> Preview</button>
+          <a class="button secondary small" [href]="p.download(report)" [attr.aria-label]="'Download CSV ' + report.name"><ui-icon name="download"/> CSV</a>
+          @if (report.hasJson) {<a class="button secondary small" [href]="p.jsonDownload(report)" [attr.aria-label]="'Download JSON ' + report.name"><ui-icon name="download"/> JSON</a>}
+        </div>
+      } @empty {<p class="review-reports-note">No reports are available for this execution yet.</p>}
+    </section>
+    <section class="panel review-page-panel"><qa-review [run]="selected" [reviewRevision]="p.reviewRevision()"/></section>
+  }
   @else {<div class="review-page-empty" role="status"><h2>Execution unavailable</h2><p>Choose a completed QA execution above.</p></div>}
 } @else if (!p.loaded()) {
   <div class="empty"><span class="spinner"></span><p>Loading executions…</p></div>

@@ -13,6 +13,78 @@ class IgnoreIntegrationTest {
     @TempDir Path runtime;
     final ObjectMapper json = new ObjectMapper();
 
+    @Test void previewIgnoreAndRestoreApplyToEveryFindingForTheSelectedColumn() throws Exception {
+        Path portal = Path.of("..").toAbsolutePath().normalize(), project = portal.resolve("../barkr-database-qa").normalize();
+        Path python = portal.resolve(".venv/Scripts/python.exe"); if (!Files.isRegularFile(python)) python = portal.resolve(".venv/bin/python");
+        QaService qa = new QaService(json, project.toString(), runtime.toString(), portal.resolve("bridge/qa_bridge.py").toString(), python.toString(), 60, 1024);
+        try {
+            ObjectNode first = (ObjectNode) json.readTree(portal.resolve("../sot_checker/examples/watch_valid.json").normalize().toFile()).get(0);
+            first.put("ID", "first-invalid-id");
+            ObjectNode second = first.deepCopy().put("ID", "second-invalid-id");
+            byte[] input = json.createArrayNode().add(first).add(second).toString().getBytes(StandardCharsets.UTF_8);
+            String id = qa.create("input", "watch", null, new MockMultipartFile("file", "columns.json", "application/json", input), null, false).path("id").asText();
+            waitFor(qa, id);
+            String reportId = detail(qa, id);
+            var preview = qa.preview(reportId, 0);
+            assertEquals(2, preview.path("activeCount").asInt());
+            ObjectNode decision = json.createObjectNode().put("sourceVersion", preview.path("sourceVersion").asText()).put("ignored", true).put("page", 0);
+            var ignored = qa.ignoreFinding(reportId, 0, decision);
+            assertEquals(0, ignored.path("activeCount").asInt()); assertEquals(2, ignored.path("ignoredCount").asInt());
+            assertEquals(0, json.readTree(qa.jsonReportPath(reportId).toFile()).size());
+            var restored = qa.ignoreFinding(reportId, 1, decision.put("ignored", false));
+            assertEquals(2, restored.path("activeCount").asInt()); assertEquals(0, restored.path("ignoredCount").asInt());
+            assertArrayEquals(input, Files.readAllBytes(runtime.resolve(id).resolve("input/columns.json")));
+        } finally { qa.close(); }
+    }
+
+    @Test void rerunsInheritAcceptedFindingsAndRestoringThemMakesTheNextAttemptValidateNormally() throws Exception {
+        Path portal = Path.of("..").toAbsolutePath().normalize(), project = portal.resolve("../barkr-database-qa").normalize();
+        Path python = portal.resolve(".venv/Scripts/python.exe"); if (!Files.isRegularFile(python)) python = portal.resolve(".venv/bin/python");
+        QaService qa = new QaService(json, project.toString(), runtime.toString(), portal.resolve("bridge/qa_bridge.py").toString(), python.toString(), 60, 1024);
+        try {
+            ObjectNode record = (ObjectNode) json.readTree(portal.resolve("../sot_checker/examples/watch_valid.json").normalize().toFile()).get(0);
+            record.put("ID", "invalid-id"); byte[] input = json.createArrayNode().add(record).toString().getBytes(StandardCharsets.UTF_8);
+            String parent = qa.create("input", "watch", null, new MockMultipartFile("file", "rerun.json", "application/json", input), 1, false).path("id").asText();
+            waitFor(qa, parent);
+            String reportId = detail(qa, parent);
+            var preview = qa.preview(reportId, 0);
+            ObjectNode decision = json.createObjectNode().put("sourceVersion", preview.path("sourceVersion").asText()).put("ignored", true).put("page", 0);
+            qa.ignoreFinding(reportId, 0, decision);
+            String child = qa.replay(parent, null, 0).path("id").asText();
+            // Decisions are a snapshot: restoring the parent cannot change an already queued rerun.
+            qa.ignoreFinding(reportId, 0, decision.deepCopy().put("ignored", false));
+            waitFor(qa, child);
+            assertEquals(parent, qa.getRun(child).path("parentRunId").asText());
+            assertEquals(1, qa.getRun(child).path("counts").path("ignored").asInt());
+            assertTrue(java.util.stream.StreamSupport.stream(qa.getRun(child).path("stages").spliterator(), false)
+                    .anyMatch(stage -> stage.path("id").asText().equals("sot") && stage.path("status").asText().equals("WARNING")));
+            String childReport = detail(qa, child);
+            var childPreview = qa.preview(childReport, 0);
+            assertEquals(0, childPreview.path("activeCount").asInt());
+            assertEquals(1, childPreview.path("ignoredCount").asInt());
+            assertEquals(1, qa.preview(childReport, 0, true).path("totalRows").asInt());
+            qa.ignoreFinding(childReport, 0, decision.deepCopy().put("sourceVersion", childPreview.path("sourceVersion").asText()).put("ignored", false));
+            String restored = qa.replay(child, null, 0).path("id").asText();
+            waitFor(qa, restored);
+            assertEquals("FAILED", qa.getRun(restored).path("status").asText());
+            assertFalse(qa.getRun(restored).has("inheritedIgnoreCount"));
+            assertEquals(1, qa.preview(detail(qa, restored), 0).path("activeCount").asInt());
+            assertEquals("FAILED", qa.getRun(parent).path("status").asText());
+            assertArrayEquals(input, Files.readAllBytes(runtime.resolve(parent).resolve("input/rerun.json")));
+        } finally { qa.close(); }
+    }
+
+    private String detail(QaService qa, String id) throws Exception {
+        return qa.reports().stream().filter(report -> report.path("runId").asText().equals(id) && report.path("type").asText().equals("QA JSON report")).findFirst().orElseThrow().path("id").asText();
+    }
+    private void waitFor(QaService qa, String id) throws Exception {
+        for (int i = 0; i < 300; i++) {
+            if (QaService.TERMINAL.contains(qa.getRun(id).path("status").asText()) && qa.health().path("activeRun").isNull()) return;
+            Thread.sleep(100);
+        }
+        fail("Fixture run did not finish");
+    }
+
     @Test void ignoreAndRestoreSynchronizeNativePreviewExportsAndLegacyRowReviews() throws Exception {
         Path portal = Path.of("..").toAbsolutePath().normalize(), project = portal.resolve("../barkr-database-qa").normalize();
         Path python = portal.resolve(".venv/Scripts/python.exe"); if (!Files.isRegularFile(python)) python = portal.resolve(".venv/bin/python");

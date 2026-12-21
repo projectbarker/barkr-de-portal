@@ -31,15 +31,23 @@ final class IssueIgnoreStore {
         return new Snapshot(Set.copyOf(ignored), state.path("version").asInt());
     }
     void set(String run, String sourceVersion, String field, String issue, boolean ignored) throws IOException {
+        setColumn(run, sourceVersion, field, List.of(issue), ignored);
+    }
+    void setColumn(String run, String sourceVersion, String field, Collection<String> issues, boolean ignored) throws IOException {
         synchronized (locks.computeIfAbsent(run, unused -> new Object())) {
-            ObjectNode state = state(run), target = null; String key = key(field, issue);
-            for (JsonNode entry : state.path("entries")) if (entry.path("id").asText().equals(key) && entry.path("sourceVersion").asText().equals(sourceVersion)) { target = (ObjectNode) entry; break; }
-            if (target != null && target.path("ignored").asBoolean() == ignored) return;
-            if (target == null && !ignored) return;
-            if (target == null) target = state.withArray("entries").addObject().put("id", key).put("sourceVersion", sourceVersion).put("problematicKey", field).put("issue", issue);
-            String at = Instant.now().toString(); target.put("ignored", ignored).put("updatedAt", at);
+            ObjectNode state = state(run);
+            String at = Instant.now().toString(); boolean changed = false;
+            for (String issue : new LinkedHashSet<>(issues)) {
+                ObjectNode target = null; String key = key(field, issue);
+                for (JsonNode entry : state.path("entries")) if (entry.path("id").asText().equals(key) && entry.path("sourceVersion").asText().equals(sourceVersion)) { target = (ObjectNode) entry; break; }
+                if (target != null && target.path("ignored").asBoolean() == ignored) continue;
+                if (target == null && !ignored) continue;
+                if (target == null) target = state.withArray("entries").addObject().put("id", key).put("sourceVersion", sourceVersion).put("problematicKey", field).put("issue", issue);
+                target.put("ignored", ignored).put("updatedAt", at); changed = true;
+                state.withArray("history").addObject().put("id", key).put("sourceVersion", sourceVersion).put("action", ignored ? "IGNORE" : "RESTORE").put("problematicKey", field).put("issue", issue).put("at", at);
+            }
+            if (!changed) return;
             state.put("version", state.path("version").asInt() + 1).put("updatedAt", at);
-            state.withArray("history").addObject().put("id", key).put("sourceVersion", sourceVersion).put("action", ignored ? "IGNORE" : "RESTORE").put("problematicKey", field).put("issue", issue).put("at", at);
             Path path = path(run); Files.createDirectories(path.getParent()); Path temporary = Files.createTempFile(path.getParent(), ".ignore-", ".tmp");
             try {
                 json.writerWithDefaultPrettyPrinter().writeValue(temporary.toFile(), state);
