@@ -206,3 +206,29 @@ def test_sot_checks_the_whole_upload_before_any_qa_listing_limit(setup, monkeypa
     report = json.loads((output.parent / 'artifacts/sot_report.json').read_text())
     assert report['records'] == 2
     assert report['status'] == 'FAIL'
+
+
+def test_fingerprint_changes_with_the_source_schema_or_any_guideline_file(setup, tmp_path, monkeypatch):
+    from sot_checker import checker
+    _, source, row, _ = setup
+    first = checker.fingerprint(source)
+    assert first == checker.fingerprint(source)
+    assert set(first) == {'input_sha256', 'guidelines_sha256', 'schema_sha256', 'checker_sha256'}
+    assert {'source_name_policy.json', 'barkr-unified-db-dev.sql'} <= set(first['guidelines_sha256'])
+    assert sum(name.endswith('.csv') for name in first['guidelines_sha256']) == 8
+    # Same hashing as the report, so a saved verdict describes exactly what was checked.
+    report = check(setup)
+    assert first['input_sha256'] == report['input_sha256'] and first['schema_sha256'] == report['schema_sha256']
+    source.write_text(json.dumps([{**row, 'ID': 'bc161bc2-57b3-4fc9-ad89-91de03e803d8'}]))
+    assert checker.fingerprint(source)['input_sha256'] != first['input_sha256']
+    other_schema = tmp_path / 'other.sql'
+    other_schema.write_text(DEFAULT_SCHEMA.read_text(encoding='utf-8') + '\n-- changed\n', encoding='utf-8')
+    assert checker.fingerprint(source, database_schema=other_schema)['schema_sha256'] != first['schema_sha256']
+    guidelines = tmp_path / 'guidelines'
+    guidelines.mkdir()
+    for path in checker.GUIDELINES_DIR.iterdir():
+        (guidelines / path.name).write_bytes(path.read_bytes())
+    monkeypatch.setattr(checker, 'GUIDELINES_DIR', guidelines)
+    unchanged = checker.fingerprint(source)['guidelines_sha256']
+    (guidelines / 'source_name_policy.json').write_text('{}', encoding='utf-8')
+    assert checker.fingerprint(source)['guidelines_sha256'] != unchanged

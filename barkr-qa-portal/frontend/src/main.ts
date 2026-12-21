@@ -12,7 +12,9 @@ interface Run {
   completedAt?: string; error?: string; limit?: number; balanced: boolean; fileBytes?: number; fileSha256?: string;
   stateSaveWarning?: string;
   parentRunId?: string; rootRunId?: string; attempt?: number; correctionRevision?: number;
-  stages: Stage[]; counts: {records: number; checks: number; passed: number; failed: number; warnings: number; loaded?: number; skipped?: number; not_processed?: number};
+  resume?: {available: boolean; stage?: string; label?: string; reason?: string};
+  resumes?: {at: string; stage: string; previousStatus: string; previousCompletedAt?: string; previousError?: string}[];
+  stages: Stage[]; counts: {records: number; checks: number; passed: number; failed: number; warnings: number; ignored?: number; loaded?: number; skipped?: number; not_processed?: number};
   logs?: {at: string; message: string}[];
 }
 interface Report { id: string; name: string; runId: string; source: string; type: string; status: string; asset: string; bytes: number; createdAt: string; legacy: boolean; hasJson?: boolean; }
@@ -23,7 +25,8 @@ interface ReviewRow { id: string; recordId: string; table: string; field: string
 interface ReviewRecord { id: string; recordId: string; rowNumber: number | null; table: string; status: string; failedCount: number; passedCount: number; ignoredCount?: number; fields: ReviewRow[]; }
 interface ReviewData { runId: string; version: number; total: number; findingCount: number; editableCount: number; page: number; pages: number; hasSource: boolean; rows: ReviewRow[]; records: ReviewRecord[]; passedRecords: number; failedRecords: number; uncheckedRecords: number; history: {version: number; at: string; changes: {recordId: string; field: string; before: unknown; after: unknown}[]}[]; }
 interface CorrectionInput { type: string; text: string; }
-interface Preview { columns: string[]; rows: string[][]; truncated?: boolean; kind?: string; downloadIncludesAllFindings?: boolean; affectedIdCounts?: number[]; initialIdPages?: AffectedIdsPage[]; rowIndices?: number[]; totalRows?: number; page?: number; pages?: number; sourceVersion?: string; ignoredCount?: number; activeCount?: number; showingIgnored?: boolean; }
+interface ReviewPreparing { preparing: true; runId: string; message: string; }
+interface Preview { columns: string[]; rows: string[][]; truncated?: boolean; kind?: string; title?: string; findings?: number; downloadIncludesAllFindings?: boolean; affectedIdCounts?: number[]; initialIdPages?: AffectedIdsPage[]; rowIndices?: number[]; totalRows?: number; page?: number; pages?: number; sourceVersion?: string; ignoredCount?: number; activeCount?: number; showingIgnored?: boolean; }
 interface AffectedIdsPage { row: number; page: number; pageSize: number; total: number; unfilteredTotal?: number; search?: string; pages: number; affected_ids: string[]; }
 interface AffectedIdsState { busy: boolean; error?: string; value?: AffectedIdsPage; }
 interface MappingFile {name: string; bytes: number; sha256: string;}
@@ -167,8 +170,11 @@ class Portal {
   mode = modeLabel;
   activeRun = isActive;
   size(bytes: number) { return bytes > 1024 * 1024 ? (bytes / 1024 / 1024).toFixed(1) + ' MB' : (bytes / 1024).toFixed(1) + ' KB'; }
+  reportType(report: Report) { return report.type === 'QA JSON report' ? 'SOT findings' : report.type; }
   duration(run: Run) {
-    const seconds = Math.max(0, Math.round((Date.parse(run.completedAt || new Date().toISOString()) - Date.parse(run.startedAt)) / 1000));
+    // A resumed run does not count the time it spent stopped.
+    const idle = (run.resumes || []).reduce((total, resume) => total + (resume.previousCompletedAt ? Math.max(0, Date.parse(resume.at) - Date.parse(resume.previousCompletedAt)) : 0), 0);
+    const seconds = Math.max(0, Math.round((Date.parse(run.completedAt || new Date().toISOString()) - Date.parse(run.startedAt) - idle) / 1000));
     return seconds < 60 ? seconds + 's' : Math.floor(seconds / 60) + 'm ' + seconds % 60 + 's';
   }
   download(report: Report) { return '/api/reports/' + report.id + '/download'; }
@@ -270,11 +276,12 @@ class QaReview {
   @Input() reviewRevision = 0;
   p = inject(Portal); router = inject(Router);
   data = signal<ReviewData | null>(null); loading = signal(false); busy = signal(''); error = signal(''); notice = signal(''); pending = signal<Record<string, CorrectionInput>>({});
+  preparationMessage = signal(''); private preparationTimer?: ReturnType<typeof setTimeout>;
   dirty = computed(() => Object.keys(this.pending()).length);
   expanded = signal<string | null>(null); editing = signal<string | null>(null); highlighted = signal<string | null>(null);
   query = ''; statusFilter = 'all'; failedColumnsOnly = false; private loadedId = ''; private loadedRevision = 0; private requestNumber = 0; private editingOriginal?: CorrectionInput; private searchTimer?: ReturnType<typeof setTimeout>;
   ngOnChanges() { if (this.loadedId !== this.run.id) { clearTimeout(this.searchTimer); this.loadedId = this.run.id; this.loadedRevision = this.reviewRevision; this.data.set(null); this.pending.set({}); this.expanded.set(null); this.editing.set(null); this.query = ''; this.statusFilter = 'all'; this.notice.set(''); void this.load(); } else if (this.loadedRevision !== this.reviewRevision) { this.loadedRevision = this.reviewRevision; void this.load(); } }
-  ngOnDestroy() { clearTimeout(this.searchTimer); this.requestNumber++; }
+  ngOnDestroy() { clearTimeout(this.searchTimer); clearTimeout(this.preparationTimer); this.requestNumber++; }
   display(value: unknown) { const text = typeof value === 'string' ? JSON.stringify(value) : JSON.stringify(value, null, 2) ?? 'null'; return text.length > 1200 ? text.slice(0, 1200) + '…' : text; }
   fullDisplay(value: unknown) { return JSON.stringify(value, null, 2) ?? 'null'; }
   websiteUrl(value: unknown): string | null {
@@ -337,10 +344,21 @@ class QaReview {
   }
   edit(row: ReviewRow, text: string) { this.pending.update(value => ({...value, [row.id]: {...this.input(row), text}})); this.notice.set(''); }
   async load(page = this.data()?.page || 1) {
+    clearTimeout(this.preparationTimer);
     const request = ++this.requestNumber; const id = this.run.id;
     this.loading.set(true); this.error.set('');
+    let preparing = false;
     try {
-      const data = await this.p.api<ReviewData>('/runs/' + id + '/review?page=' + page + '&query=' + encodeURIComponent(this.query) + '&status=' + this.statusFilter);
+      const response = await this.p.api<ReviewData | ReviewPreparing>('/runs/' + id + '/review?page=' + page + '&query=' + encodeURIComponent(this.query) + '&status=' + this.statusFilter);
+      if (request !== this.requestNumber || this.run.id !== id) return;
+      if ('preparing' in response && response.preparing) {
+        preparing = true;
+        this.preparationMessage.set(response.message);
+        this.preparationTimer = setTimeout(() => { if (this.run.id === id) void this.load(page); }, 2000);
+        return;
+      }
+      const data = response as ReviewData;
+      this.preparationMessage.set('');
       if (!Array.isArray(data.records)) throw new Error('Restart Spring Boot to load the full-row QA review.');
       if (request === this.requestNumber && this.run.id === id) {
         this.data.set(data);
@@ -348,7 +366,7 @@ class QaReview {
       }
     }
     catch (e) { if (request === this.requestNumber) this.error.set((e as Error).message); }
-    finally { if (request === this.requestNumber) this.loading.set(false); }
+    finally { if (request === this.requestNumber && !preparing) { this.loading.set(false); this.preparationMessage.set(''); } }
   }
   scheduleSearch() { clearTimeout(this.searchTimer); this.searchTimer = setTimeout(() => this.search(), 250); }
   search() { clearTimeout(this.searchTimer); this.searchTimer = undefined; void this.load(1); }
@@ -382,6 +400,27 @@ class QaReview {
     } catch (e) { this.error.set((e as Error).message); }
     finally { this.busy.set(''); }
   }
+  canResume() {
+    return !!this.data() && !!this.run.resume?.available && this.data()!.version === 0
+      && !this.dirty() && !this.busy() && !this.loading() && !this.p.active() && this.p.canRun(this.run.mode);
+  }
+  resumeHelp() {
+    if ((this.data()?.version || 0) > 0) return 'Saved corrections require Rerun QA so the corrected JSON is validated again.';
+    return this.run.resume?.available
+      ? 'Resume continues this run from ' + this.run.resume.label + ' using its retained source. Completed SOT validation is kept.'
+        + (this.run.resume.stage === 'qa' && this.run.mode === 'check' ? ' Database loading is not repeated.' : '')
+      : this.run.resume?.reason || '';
+  }
+  async resume() {
+    if (!this.canResume()) return;
+    this.error.set(''); this.busy.set('resume');
+    try {
+      const run = await this.p.api<Run>('/runs/' + this.run.id + '/resume', {method: 'POST'});
+      this.p.selected.set(run); await this.p.refresh();
+      await this.router.navigate(['/runs', run.id]);
+    } catch (e) { this.error.set((e as Error).message); }
+    finally { this.busy.set(''); }
+  }
 }
 
 @Component({standalone: true, imports: [CommonModule, FormsModule, UiSelect, Icon, Badge, RouterLink, QaReview], templateUrl: './qa-review-page.html'})
@@ -396,6 +435,10 @@ class QaReviewPage {
     if (requested) return this.eligible().find(run => run.id === requested) || null;
     return this.eligible().find(run => run.id === this.p.selected()?.id) || this.eligible()[0] || null;
   });
+  reports = computed(() => {
+    const id = this.run()?.id;
+    return id ? this.p.reports().filter(report => report.runId === id) : [];
+  });
   options = computed(() => this.eligible().map(run => ({value: run.id, label: run.id + ' · ' + this.p.asset(run.asset) + ' · ' + run.filename})));
   private routeSubscription = this.route.queryParamMap.subscribe(params => this.requestedId.set(params.get('run') || ''));
   chooseRun(id: string) {
@@ -408,24 +451,50 @@ class QaReviewPage {
 
 @Component({selector: 'run-monitor', standalone: true, imports: [CommonModule, Icon, Badge], template: `
   @if (p.selected(); as run) {
-    <section class="panel monitor"><div class="panel-heading"><div><div class="eyebrow">{{run.id}}</div><h2>{{run.filename}}</h2><p>{{p.mode(run.mode)}} <span class="middot">·</span> {{p.asset(run.asset)}} <span class="middot">·</span> {{p.duration(run)}}</p></div><div class="inline"><status-badge [status]="run.status"/>@if (p.activeRun(run)) {<button class="button danger-outline small" (click)="p.cancel(run.id)"><ui-icon name="stop"/> Cancel run</button>}</div></div>
+    <section class="panel monitor"><div class="panel-heading"><div><div class="eyebrow">{{run.id}}</div><h2>{{run.filename}}</h2><p>{{p.mode(run.mode)}} <span class="middot">·</span> {{p.asset(run.asset)}} <span class="middot">·</span> {{p.duration(run)}}@if (lastResume(run); as resumed) { <span class="middot">·</span> Resumed {{resumed.at | date:'MMM d, h:mm a'}}}</p></div><div class="inline"><status-badge [status]="run.status"/>@if (p.activeRun(run)) {<button class="button danger-outline small" (click)="p.cancel(run.id)"><ui-icon name="stop"/> Cancel run</button>}</div></div>
       <div class="monitor-body"><div class="stage-list">@for (stage of run.stages; track stage.id; let i = $index) {
         <div class="stage-row" [class]="'stage-row ' + stage.status.toLowerCase()"><span class="stage-indicator">@if (stage.status === 'PASSED' || stage.status === 'WARNING') {<ui-icon name="check"/>} @else if (stage.status === 'FAILED') {<ui-icon name="close"/>} @else if (stage.status === 'RUNNING') {<span class="spinner"></span>} @else {<span>{{i + 1}}</span>}</span><div class="stage-content"><strong>{{stage.label}}</strong><p>{{stage.message || descriptions[stage.id]}}</p></div><status-badge [status]="stage.status"/></div>
       }</div><div class="execution-summary"><span>Records selected<strong>{{run.counts.records | number}}</strong></span><span>{{run.mode === 'load' ? 'Loaded' : 'Checks executed'}}<strong>{{(run.mode === 'load' ? run.counts.loaded || 0 : run.counts.checks) | number}}</strong></span><span>{{run.mode === 'load' ? 'Duplicates skipped' : 'Passed checks'}}<strong class="green-text">{{(run.mode === 'load' ? run.counts.skipped || 0 : run.counts.passed) | number}}</strong></span><span>{{run.mode === 'load' ? 'Failed records' : 'Findings'}}<strong [class.red-text]="run.counts.failed > 0">{{run.counts.failed | number}}</strong></span></div></div>
       @if (run.counts.warnings > 0) {<div class="sot-warning-notice" role="status"><ui-icon name="warning"/><div><strong>{{run.counts.warnings | number}} warnings</strong><p>Review the summary and detailed report below. Accepted historical source names do not block database QA.</p></div></div>}
       @if (run.mode === 'load' && run.counts.not_processed) {<div class="file-metadata">{{run.counts.not_processed | number}} records were not processed.</div>}
-      @if (run.error) {<div class="error-box"><ui-icon name="warning"/><div><strong>Execution stopped</strong><p>{{run.error}}</p></div></div>}
+      @if (run.status === 'FAILED' || run.status === 'CANCELLED') {<div class="error-box"><ui-icon name="warning"/><div><strong>{{run.status === 'CANCELLED' ? 'Execution cancelled' : run.error ? 'Execution stopped' : 'Pipeline failed'}}</strong>@if (run.error) {<p>{{run.error}}</p>}
+        @if (run.resume; as resume) {<div class="stopped-actions">
+          <button type="button" class="button primary small" [disabled]="!canStart(run) || !resume.available" (click)="start(run, 'resume')"><ui-icon name="play"/> {{busy() === 'resume' ? 'Resuming…' : resume.available ? 'Resume from ' + resume.label : 'Resume'}}</button>
+          <button type="button" class="button secondary small" [disabled]="!canStart(run)" (click)="start(run, 'restart')"><ui-icon name="refresh"/> {{busy() === 'restart' ? 'Starting…' : 'Rerun from start'}}</button>
+        </div><p class="stopped-help">{{actionHelp(run)}}</p>}
+      </div></div>}
       @if (run.stateSaveWarning) {<div class="sot-warning-notice" role="status"><ui-icon name="warning"/><div><strong>Run status saving</strong><p>{{run.stateSaveWarning}}</p></div></div>}
       <div class="log-header"><h3 class="log-title"><button type="button" class="log-toggle" [attr.aria-expanded]="logsOpenFor() === run.id" [attr.aria-controls]="'execution-logs-' + run.id" (click)="toggleLogs(run.id)"><span>Execution logs</span><span class="log-status">{{p.activeRun(run) ? 'Updating live' : 'Execution finished'}} <span class="tiny-dot" [class.green]="p.activeRun(run)"></span></span><ui-icon class="qa-review-caret" name="chevron"/></button></h3></div>
       <div class="log-console" [id]="'execution-logs-' + run.id" [hidden]="logsOpenFor() !== run.id" role="log" aria-label="Execution logs">@for (log of run.logs || []; track $index) {<div><time>{{log.at | date:'HH:mm:ss'}}</time><span>{{log.message}}</span></div>} @if (!run.logs?.length) {<div><span>Waiting for the loader…</span></div>}</div>
-      @if (reports().length) {<div class="run-artifacts"><h3><ui-icon name="folder"/> Run reports</h3>@for (report of reports(); track report.id) {<div class="artifact"><ui-icon name="file"/><span>{{report.name}}<small>{{report.type}} <span class="middot">·</span> {{p.size(report.bytes)}}</small></span><button class="button secondary small" (click)="p.showPreview(report)"><ui-icon name="eye"/> Preview</button><a class="button secondary small" [href]="p.download(report)"><ui-icon name="download"/> CSV</a>@if (report.hasJson) {<a class="button secondary small" [href]="p.jsonDownload(report)"><ui-icon name="download"/> JSON</a>}</div>}</div>}
+      @if (reports().length) {<div class="run-artifacts"><h3><ui-icon name="folder"/> Run reports</h3>@for (report of reports(); track report.id) {<div class="artifact"><ui-icon name="file"/><span>{{report.name}}<small>{{p.reportType(report)}} <span class="middot">·</span> {{p.size(report.bytes)}}</small></span><button class="button secondary small" (click)="p.showPreview(report)"><ui-icon name="eye"/> Preview</button><a class="button secondary small" [href]="p.download(report)"><ui-icon name="download"/> CSV</a>@if (report.hasJson) {<a class="button secondary small" [href]="p.jsonDownload(report)"><ui-icon name="download"/> JSON</a>}</div>}</div>}
       @if (run.fileSha256) {<details class="file-metadata"><summary>File details</summary><p>Original file: {{run.filename}} ({{p.size(run.fileBytes || 0)}})</p><p class="mono">SHA-256: {{run.fileSha256}}</p></details>}
     </section>
   }
 `})
 class RunMonitor {
-  p = inject(Portal);
+  p = inject(Portal); router = inject(Router);
   logsOpenFor = signal<string | null>(null);
+  busy = signal<'' | 'resume' | 'restart'>('');
+  canStart(run: Run) { return !this.busy() && !this.p.active() && this.p.canRun(run.mode); }
+  lastResume(run: Run) { return run.resumes?.length ? run.resumes[run.resumes.length - 1] : null; }
+  actionHelp(run: Run) {
+    if (!this.p.canRun(run.mode)) return 'Administrator access is required to rerun or resume a workflow that loads data.';
+    if (this.p.active()) return 'Another run is in progress. Wait for it to finish, then rerun or resume this one.';
+    if (!run.resume?.available) return run.resume?.reason || '';
+    return 'Resume continues this run at ' + run.resume.label + ' and keeps its SOT validation'
+      + (run.resume.stage === 'push' ? '; records already in the database are skipped.' : '.') + ' Rerun from start begins a new run with JSON file validation.';
+  }
+  /** Resume continues this run in place; restart opens the new run it creates. */
+  async start(run: Run, action: 'resume' | 'restart') {
+    if (!this.canStart(run) || (action === 'resume' && !run.resume?.available)) return;
+    this.busy.set(action);
+    try {
+      const started = await this.p.api<Run>('/runs/' + encodeURIComponent(run.id) + '/' + action, {method: 'POST'});
+      this.p.selected.set(started); await this.p.refresh();
+      if (started.id !== run.id) await this.router.navigate(['/runs', started.id]);
+    } catch (e) { this.p.notify(e); }
+    finally { this.busy.set(''); }
+  }
   toggleLogs(id: string) { this.logsOpenFor.update(current => current === id ? null : id); }
   descriptions: Record<string, string> = {validation: 'Select records', sot: 'Validate SOT rules', push: 'Push selected records to the database', connection: 'Connect to database', qa: 'Run checks', reports: 'Generate reports'};
   reports = computed(() => this.p.reports().filter(r => r.runId === this.p.selected()?.id));
@@ -611,7 +680,7 @@ class HistoryPage {
   <div class="page-heading"><h1>Report Library</h1></div>
   <section class="panel"><div class="filter-bar"><div class="search-field"><ui-icon name="search"/><input aria-label="Search reports" placeholder="Search reports" [ngModel]="query()" (ngModelChange)="query.set($event)"/></div><ui-select aria-label="Filter report type" [ngModel]="type()" (ngModelChange)="type.set($event)" [options]="typeOptions"/><ui-select aria-label="Filter report origin" [ngModel]="origin()" (ngModelChange)="origin.set($event)" [options]="originOptions"/></div>
     <div class="filter-bar secondary-filters"><ui-select aria-label="Filter report result" [ngModel]="status()" (ngModelChange)="status.set($event)" [options]="statusOptions"/><ui-select aria-label="Filter report asset" [ngModel]="asset()" (ngModelChange)="asset.set($event)" [options]="assetOptions"/><ui-select aria-label="Filter report date" [ngModel]="days()" (ngModelChange)="days.set($event)" [options]="dateOptions"/><span>{{filtered().length}} reports found</span><button class="text-link" (click)="reset()">Reset filters</button></div>
-    <div class="table-scroll"><table class="report-table"><thead><tr><th>Report file</th><th>Source / Run</th><th>Type</th><th>Result</th><th>Created</th><th>Actions</th></tr></thead><tbody>@for (report of pageRows(); track report.id) {<tr><td><div class="file-link"><span class="file-symbol csv">CSV</span><span><strong [title]="report.name">{{report.name}}</strong><small>{{p.size(report.bytes)}}</small></span></div></td><td><span class="report-source" [title]="report.source">{{report.source}}</span>@if (report.runId) {<a class="run-link" [routerLink]="['/runs', report.runId]">{{report.runId}}</a>} @else {<small class="subtext">From engine reports/</small>}</td><td><span class="type-label">{{report.type}}</span></td><td><status-badge [status]="report.status"/></td><td>{{report.createdAt | date:'MMM d, y'}}</td><td><div class="inline"><button class="icon-button" (click)="p.showPreview(report)" [disabled]="p.previewLoading()" [attr.aria-label]="'Preview ' + report.name"><ui-icon name="eye"/></button><a class="icon-button" [href]="p.download(report)" [attr.aria-label]="'Download CSV ' + report.name"><ui-icon name="download"/></a>@if (report.hasJson) {<a class="button secondary small" [href]="p.jsonDownload(report)" [attr.aria-label]="'Download JSON ' + report.name">JSON</a>}</div></td></tr>}</tbody></table></div>
+    <div class="table-scroll"><table class="report-table"><thead><tr><th>Report file</th><th>Source / Run</th><th>Type</th><th>Result</th><th>Created</th><th>Actions</th></tr></thead><tbody>@for (report of pageRows(); track report.id) {<tr><td><div class="file-link"><span class="file-symbol csv">CSV</span><span><strong [title]="report.name">{{report.name}}</strong><small>{{p.size(report.bytes)}}</small></span></div></td><td><span class="report-source" [title]="report.source">{{report.source}}</span>@if (report.runId) {<a class="run-link" [routerLink]="['/runs', report.runId]">{{report.runId}}</a>} @else {<small class="subtext">From engine reports/</small>}</td><td><span class="type-label">{{p.reportType(report)}}</span></td><td><status-badge [status]="report.status"/></td><td>{{report.createdAt | date:'MMM d, y'}}</td><td><div class="inline"><button class="icon-button" (click)="p.showPreview(report)" [disabled]="p.previewLoading()" [attr.aria-label]="'Preview ' + report.name"><ui-icon name="eye"/></button><a class="icon-button" [href]="p.download(report)" [attr.aria-label]="'Download CSV ' + report.name"><ui-icon name="download"/></a>@if (report.hasJson) {<a class="button secondary small" [href]="p.jsonDownload(report)" [attr.aria-label]="'Download JSON ' + report.name">JSON</a>}</div></td></tr>}</tbody></table></div>
     @if (!filtered().length) {<div class="empty"><span class="empty-icon"><ui-icon name="folder"/></span><h3>No reports found</h3><button class="button secondary" (click)="reset()">Reset filters</button></div>}
     <div class="pagination"><span>Showing {{filtered().length ? (safePage() - 1) * 15 + 1 : 0}}–{{Math.min(safePage() * 15, filtered().length)}} of {{filtered().length}}</span><div><button class="button secondary small" [disabled]="safePage() <= 1" (click)="page.set(safePage() - 1)">Previous</button><span>{{safePage()}} / {{totalPages()}}</span><button class="button secondary small" [disabled]="safePage() >= totalPages()" (click)="page.set(safePage() + 1)">Next</button></div></div>
   </section>
@@ -619,7 +688,7 @@ class HistoryPage {
 class ReportsPage {
   get assetOptions() { return this.assets.map(value => ({value, label: this.p.asset(value)})); }
   dateOptions = [{value: 'all', label: 'All time'}, {value: '7', label: 'Last 7 days'}, {value: '30', label: 'Last 30 days'}];
-  typeOptions = [{value: 'all', label: 'All report types'}, ...['Loading results', 'Detailed findings', 'Run summary'].map(value => ({value, label: value}))];
+  typeOptions = [{value: 'all', label: 'All report types'}, {value: 'QA JSON report', label: 'SOT findings'}, ...['Database QA results', 'JSON QA results', 'Execution failure', 'Loading results', 'Detailed findings', 'Run summary'].map(value => ({value, label: value}))];
   originOptions = [{value: 'all', label: 'All sources'}, {value: 'portal', label: 'Portal runs'}, {value: 'legacy', label: 'Existing engine reports'}];
   statusOptions = [{value: 'all', label: 'All results'}, ...['PASSED', 'FAILED', 'WARNING', 'ARCHIVED'].map(value => ({value, label: value[0] + value.slice(1).toLowerCase()}))];
   p = inject(Portal); assets = ASSETS; Math = Math; query = signal(''); type = signal('all'); origin = signal('all'); status = signal('all'); asset = signal('all'); days = signal('all'); page = signal(1);
@@ -872,10 +941,18 @@ class NativeReportView {
     <div class="modal-backdrop" (click)="p.preview.set(null)">
       <section class="preview-modal" role="dialog" aria-modal="true" aria-label="Report preview" (click)="$event.stopPropagation()">
         <div class="panel-heading"><div><div class="eyebrow">REPORT PREVIEW</div>
-          <h2>{{preview.data.kind === 'native_qa_report' ? 'QA report' : preview.data.kind === 'pipeline_summary' ? 'Run summary' : preview.data.kind === 'detailed_report' ? 'Detailed results' : preview.data.kind === 'sot_warning_summary' ? 'Accepted sources with warnings' : preview.data.kind === 'sot_summary' ? (preview.data.rows.length ? 'Why SOT validation failed' : 'No SOT failures') : preview.report.name}}</h2>
+          <h2>{{preview.data.kind === 'native_qa_report' ? 'SOT report' : preview.data.kind === 'stage_findings' ? preview.data.title : preview.data.kind === 'pipeline_summary' ? 'Run summary' : preview.data.kind === 'detailed_report' ? 'Detailed results' : preview.data.kind === 'sot_warning_summary' ? 'Accepted sources with warnings' : preview.data.kind === 'sot_summary' ? (preview.data.rows.length ? 'Why SOT validation failed' : 'No SOT failures') : preview.report.name}}</h2>
           @if (preview.data.kind === 'native_qa_report') {
-            <p>{{preview.data.totalRows | number}} {{preview.data.showingIgnored ? 'ignored' : 'active'}} findings. Ignore applies to this finding and its affected rows in this run.</p>
+            <p>{{preview.data.totalRows | number}} {{preview.data.showingIgnored ? 'ignored' : 'active'}} findings. Ignore or Restore applies to all SOT findings for the selected column in this file.</p>
             <p>Downloads include active findings. Use Show ignored to restore a finding.</p>
+            <p>Reruns exclude ignored columns from SOT blocking. When all SOT findings are ignored, the pipeline continues to its remaining stages. Unreadable or empty JSON still needs correction.</p>
+            @for (report of stageReports(preview.report); track report.id) {
+              <button class="button secondary small" [disabled]="p.previewLoading()" (click)="p.showPreview(report)">View {{p.reportType(report)}}</button>
+            }
+          } @else if (preview.data.kind === 'stage_findings') {
+            <p>{{preview.data.findings | number}} failed or unverified checks out of {{preview.data.totalRows | number}} results. Failures are shown first.</p>
+            <p>SOT ignore decisions do not hide these results. Downloads include every result.</p>
+            <p>{{preview.data.rows.length}} rows shown{{preview.data.truncated ? ' (preview only)' : ''}}.</p>
           } @else if (preview.data.kind === 'pipeline_summary') {
             <p>Overall result and grouped results from this execution. A record may appear in more than one group.</p>
           } @else if (preview.data.kind === 'detailed_report') {
@@ -929,9 +1006,9 @@ class NativeReportView {
               }
             </div>
           } @else {
-            <table [class.detailed-results]="preview.data.kind === 'detailed_report'"><thead><tr>@for (column of preview.data.columns; track $index) {<th>{{column.replaceAll('_', ' ')}}</th>}</tr></thead><tbody>@for (row of preview.data.rows; track $index) {<tr [class.report-warning-row]="preview.data.kind === 'detailed_report' && previewCell(preview.data, row, 'severity') === 'WARNING'">@for (value of row; track $index; let columnIndex = $index) {<td [title]="value" [class.wide-report-cell]="['message', 'expected_value', 'suggested_action', 'record_id'].includes(preview.data.columns[columnIndex])">@if (preview.data.kind === 'detailed_report' && preview.data.columns[columnIndex] === 'status') {<status-badge [status]="reportStatus(value)"/>} @else { {{value}} }</td>}</tr>}</tbody></table>
+            <table [class.detailed-results]="preview.data.kind === 'detailed_report' || preview.data.kind === 'stage_findings'"><thead><tr>@for (column of preview.data.columns; track $index) {<th>{{column.replaceAll('_', ' ')}}</th>}</tr></thead><tbody>@for (row of preview.data.rows; track $index) {<tr [class.report-warning-row]="preview.data.kind === 'detailed_report' && previewCell(preview.data, row, 'severity') === 'WARNING'">@for (value of row; track $index; let columnIndex = $index) {<td [title]="value" [class.wide-report-cell]="['message', 'expected_value', 'suggested_action', 'record_id'].includes(preview.data.columns[columnIndex])">@if (preview.data.columns[columnIndex] === 'status') {<status-badge [status]="reportStatus(value)"/>} @else { {{value}} }</td>}</tr>}</tbody></table>
           }
-          @if (!preview.data.rows.length) {<div class="empty"><ui-icon name="check"/><h3>No findings in this report</h3></div>}
+          @if (!preview.data.rows.length) {<div class="empty"><ui-icon name="check"/><h3>{{preview.data.kind === 'native_qa_report' ? (preview.data.showingIgnored ? 'No ignored SOT findings' : 'No active SOT findings') : 'No findings in this report'}}</h3>@if (preview.data.kind === 'native_qa_report' && stageReports(preview.report).length) {<p>Open the results linked above to review checks from the later stages.</p>}</div>}
         </div>
         <div class="modal-footer"><button class="button secondary" (click)="p.preview.set(null)">Close preview</button>@if (preview.report.hasJson) {<a class="button secondary" [href]="p.jsonDownload(preview.report)"><ui-icon name="download"/>Download JSON</a>}<a class="button primary" [href]="p.download(preview.report)"><ui-icon name="download"/>Download CSV</a></div>
       </section>
@@ -950,6 +1027,7 @@ class App {
   summaryGroups(data: Preview) { return data.rows.filter(row => this.previewCell(data, row, 'row_type') === 'FINDING_GROUP'); }
   summaryValue(data: Preview, column: string) { return this.previewCell(data, data.rows.find(row => this.previewCell(data, row, 'row_type') === 'RUN') || data.rows[0] || [], column); }
   reportStatus(status: string) { return status === 'PASS' ? 'PASSED' : status === 'FAIL' ? 'FAILED' : status; }
+  stageReports(report: Report) { return this.p.reports().filter(item => item.runId === report.runId && ['Database QA results', 'JSON QA results', 'Execution failure'].includes(item.type)); }
   closeOverlay() { this.p.preview.set(null); this.menuOpen.set(false); }
 }
 

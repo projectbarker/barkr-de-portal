@@ -14,6 +14,11 @@ import java.nio.file.*;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
@@ -22,7 +27,50 @@ public class ReviewService {
     private final QaService qa;
     private final ObjectMapper json;
     private final Map<String, Object> locks = new ConcurrentHashMap<>();
+    private final Map<String, CompletableFuture<Void>> preparations = new ConcurrentHashMap<>();
+    // A large review must not compete with other review builders for VM memory.
+    private final ThreadPoolExecutor preparationExecutor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(4), work -> { Thread thread = new Thread(work, "qa-review-preparation"); thread.setDaemon(true); return thread; });
+    private long operationTimeoutSeconds = 900;
     public ReviewService(QaService qa, ObjectMapper json) { this.qa = qa; this.json = json; }
+    @org.springframework.beans.factory.annotation.Value("${portal.review-timeout-seconds:900}")
+    void setOperationTimeoutSeconds(long seconds) {
+        if (seconds < 1) throw new IllegalArgumentException("Review timeout must be positive.");
+        operationTimeoutSeconds = seconds;
+    }
+    @jakarta.annotation.PreDestroy
+    void close() { preparationExecutor.shutdownNow(); }
+
+    public ObjectNode reviewAsync(String id, String query, int page, String status) throws IOException {
+        requireFinished(id);
+        CompletableFuture<Void> preparation;
+        try {
+            preparation = preparations.computeIfAbsent(id, key -> {
+                CompletableFuture<Void> future = new CompletableFuture<>();
+                preparationExecutor.execute(() -> {
+                    try { review(key, "", 1, "all"); future.complete(null); }
+                    catch (Throwable failure) {
+                        future.completeExceptionally(failure);
+                        if (failure instanceof Error error) throw error;
+                    }
+                });
+                return future;
+            });
+        } catch (RejectedExecutionException busy) {
+            throw error(HttpStatus.TOO_MANY_REQUESTS, "Other QA reviews are being prepared. Please retry shortly.");
+        }
+        if (!preparation.isDone()) return json.createObjectNode().put("preparing", true).put("runId", id)
+                .put("message", "Preparing QA review. Large files can take several minutes; this page will update automatically.");
+        try { preparation.join(); }
+        catch (CompletionException failed) {
+            preparations.remove(id, preparation); // A deliberate retry can start a fresh preparation.
+            Throwable cause = failed.getCause();
+            if (cause instanceof IOException io) throw io;
+            if (cause instanceof RuntimeException runtime) throw runtime;
+            throw new IOException("Unable to prepare QA review.", cause);
+        }
+        return review(id, query, page, status);
+    }
     @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
     void warmRecentIndexes() {
         record Candidate(String id, long touched) {}
@@ -40,9 +88,7 @@ public class ReviewService {
             } catch (IOException | RuntimeException ignored) { /* Normal requests report any unavailable run. */ }
         }
         List<String> recent = candidates.stream().sorted(Comparator.comparingLong(Candidate::touched).reversed()).limit(2).map(Candidate::id).toList();
-        if (!recent.isEmpty()) java.util.concurrent.CompletableFuture.runAsync(() -> {
-            for (String id : recent) try { review(id, "", 1, "all"); } catch (IOException | RuntimeException ignored) { /* Warm-up never prevents portal startup. */ }
-        });
+        for (String id : recent) try { reviewAsync(id, "", 1, "all"); } catch (IOException | RuntimeException ignored) { /* Warm-up never prevents portal startup. */ }
     }
     private Object lock(String id) { return locks.computeIfAbsent(id, key -> new Object()); }
     private static ResponseStatusException error(HttpStatus status, String message) { return new ResponseStatusException(status, message); }
@@ -243,7 +289,11 @@ public class ReviewService {
         builder.environment().put("PYTHONIOENCODING", "utf-8");
         Process process = builder.start();
         try {
-            if (!process.waitFor(120, TimeUnit.SECONDS)) { process.destroyForcibly(); throw error(HttpStatus.REQUEST_TIMEOUT, "Preparing the corrected file took too long. Retry the operation."); }
+            if (!process.waitFor(operationTimeoutSeconds, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                String operation = arguments.get(0).equals("apply") ? "Writing the corrected JSON" : "Preparing QA review";
+                throw error(HttpStatus.REQUEST_TIMEOUT, operation + " exceeded the preparation time limit. Retry, or ask an administrator to check the review worker logs.");
+            }
             if (process.exitValue() != 0) {
                 String message = Files.readString(log, StandardCharsets.UTF_8);
                 throw error(HttpStatus.BAD_REQUEST, message.substring(0, Math.min(message.length(), 2000)).trim());

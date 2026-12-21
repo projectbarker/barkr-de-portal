@@ -2,7 +2,7 @@
   <ng-template #linkedValue let-value let-numberText="numberText"><pre class="record-value">@for (part of linkedParts(value, numberText); track $index) {@if (part.href) {<a class="review-url" [href]="part.href" target="_blank" rel="noopener noreferrer" [attr.aria-label]="part.href + ' (opens in a new tab)'">{{part.text}}</a>} @else {{{part.text}}}}</pre></ng-template>
   <div class="qa-review-content" role="region" aria-label="QA Review rows">
   @if (run.parentRunId) {<div class="review-lineage">Attempt {{run.attempt || 2}} <span class="middot">·</span><a [routerLink]="['/runs', run.parentRunId]">Previous run: {{run.parentRunId}}</a></div>}
-  @if (loading()) {<div class="empty review-loading"><span class="spinner"></span><p>Loading rows…</p></div>}
+  @if (loading()) {<div class="empty review-loading" role="status"><span class="spinner"></span><p>{{preparationMessage() || 'Loading rows…'}}</p></div>}
   @if (error()) {<div class="error-box" role="alert"><ui-icon name="warning"/><span>{{error()}}</span></div>}
   @if (data(); as d) {
     <div class="review-filter">
@@ -76,7 +76,11 @@
     } @else if (!loading()) {<div class="review-empty">{{query || statusFilter !== 'all' ? 'No matching rows.' : 'No row results.'}}</div>}
     @if (d.pages > 1) {<div class="pagination"><span>Page {{d.page}} / {{d.pages}}</span><div><button class="button secondary small" [disabled]="d.page <= 1 || loading() || busy()" (click)="load(d.page - 1)">Previous</button><button class="button secondary small" [disabled]="d.page >= d.pages || loading() || busy()" (click)="load(d.page + 1)">Next</button></div></div>}
     @if (notice()) {<div class="review-notice" role="status"><ui-icon name="check"/>{{notice()}}</div>}
-    <div class="review-actions"><div>@if (d.hasSource) {<button class="button secondary" [disabled]="!dirty() || !!busy() || loading()" (click)="save()"><ui-icon name="check"/>{{busy() === 'save' ? 'Saving…' : 'Save corrections'}}@if (dirty()) {<span class="save-count">{{dirty()}}</span>}</button>}@if (d.version > 0) {<a class="button secondary" [href]="'/api/runs/' + run.id + '/corrected-file'"><ui-icon name="download"/> Corrected JSON</a>}</div><button class="button primary" [disabled]="!!busy() || loading() || dirty() > 0 || !!p.active() || !p.canRun(run.mode)" (click)="rerun()"><ui-icon name="play"/>{{busy() === 'rerun' ? 'Starting…' : 'Rerun QA'}}</button></div>
+    <div class="review-actions">
+      <div>@if (d.hasSource) {<button class="button secondary" [disabled]="!dirty() || !!busy() || loading()" (click)="save()"><ui-icon name="check"/>{{busy() === 'save' ? 'Saving…' : 'Save corrections'}}@if (dirty()) {<span class="save-count">{{dirty()}}</span>}</button>}@if (d.version > 0) {<a class="button secondary" [href]="'/api/runs/' + run.id + '/corrected-file'"><ui-icon name="download"/> Corrected JSON</a>}</div>
+      <div class="inline">@if (run.resume; as point) {<button type="button" class="button secondary" [disabled]="!canResume()" [title]="resumeHelp()" (click)="resume()"><ui-icon name="play"/>{{busy() === 'resume' ? 'Resuming…' : point.available ? 'Resume from ' + point.label : 'Resume'}}</button>}<button class="button primary" [disabled]="!!busy() || loading() || dirty() > 0 || !!p.active() || !p.canRun(run.mode)" (click)="rerun()"><ui-icon name="play"/>{{busy() === 'rerun' ? 'Starting…' : 'Rerun QA'}}</button></div>
+    </div>
+    @if (run.resume) {<p class="stopped-help">{{resumeHelp()}}</p>}
     @if (d.history.length) {<details class="correction-history"><summary>Correction history</summary>@for (revision of d.history.slice().reverse(); track revision.version) {<div class="revision-entry"><strong>Revision {{revision.version}}</strong><time>{{revision.at | date:'MMM d, y, h:mm a'}}</time>@for (change of revision.changes; track $index) {<p><span>{{change.recordId}} / {{change.field}}</span><code>{{display(change.before)}}</code><span>to</span><code>{{display(change.after)}}</code></p>}</div>}</details>}
   }
   </div>

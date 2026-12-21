@@ -30,6 +30,23 @@ def _hash(path):
     return digest.hexdigest()
 
 
+def fingerprint(input_path, *, database_schema=None):
+    """Hash everything an SOT verdict depends on: the source, every guideline file, the schema and the checker code.
+
+    A saved verdict may be reused (the portal's resume) only while this is unchanged.
+    """
+    schema = Path(database_schema).resolve() if database_schema else DEFAULT_SCHEMA
+    package = Path(__file__).resolve().parent
+    code = hashlib.sha256()
+    for path in sorted([*package.glob("*.py"), *(package / "loader").glob("*.py")]):
+        code.update(f"{path.relative_to(package).as_posix()}:{_hash(path)}\n".encode())
+    return {"input_sha256": _hash(Path(input_path).resolve()),
+            "guidelines_sha256": {path.relative_to(GUIDELINES_DIR).as_posix(): _hash(path)
+                                  for path in sorted(GUIDELINES_DIR.rglob("*")) if path.is_file()},
+            "schema_sha256": _hash(schema) if schema.is_file() else None,
+            "checker_sha256": code.hexdigest()}
+
+
 def _field_path(key, message):
     # The native report identifies a child by name and puts its list index in the message.
     nested = re.fullmatch(r"([^\[\]]+)\[([^\[\]]+)\]", key)

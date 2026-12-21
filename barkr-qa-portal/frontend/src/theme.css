@@ -111,6 +111,8 @@ main { padding-top: 30px; }
 .review-run-picker label { display: block; margin-bottom: 7px; font-size: 11px; font-weight: 400; color: #888; }
 .review-run-panel > .button { margin-left: auto; }
 .review-switch-note { width: 100%; color: #8a701d; font-size: 11px; }
+.review-reports-panel { margin-bottom: 22px; }
+.review-reports-note { color: #838383; font-size: 12px; line-height: 1.6; margin: 10px 0 16px; }
 .review-page-panel .qa-review { margin: 0; border-top: 0; background: #fff; border-radius: 14px; overflow: hidden; }
 .review-page-panel .review-filter { padding: 20px 24px; flex-wrap: wrap; }
 .review-page-panel .review-filter > .count { flex-shrink: 0; width: auto; margin: 0; }
@@ -127,6 +129,10 @@ main { padding-top: 30px; }
 .login-card h1 { font-weight: 500; }
 .login-divider { background: var(--gold); }
 .login-submit { font-family: inherit; }
+
+/* Run Details: actions for a run that stopped before it finished. */
+.stopped-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.error-box .stopped-help { margin-top: 8px; color: #6f6f6f; font-size: 12px; line-height: 18px; }
 
 @media(max-width: 1100px) { .sidebar nav a { font-size: 11px; } }
 @media(max-width: 900px) { :root { --sidebar: 0px; } .sidebar { width: 232px; } .sidebar nav a { font-size: 12px; } }

@@ -29,6 +29,84 @@ def issue(record="bad-id", field="signed", **extra):
     return {"record_id": record, "table_name": "feed", "column_name": field, "status": "FAIL", "actual_value": "yes", "expected_value": "boolean", **extra}
 
 
+def test_repeated_column_names_use_bounded_cache_without_changing_normalization(monkeypatch):
+    from src import file_source
+    original = file_source._normalize_column_name
+    calls = []
+
+    def counted(value):
+        calls.append(value)
+        return original(value)
+
+    review._normalized_text.cache_clear()
+    monkeypatch.setattr(file_source, "_normalize_column_name", counted)
+    try:
+        for _ in range(100):
+            assert review.normalized("AssetPrice") == "asset_price"
+            assert review.normalized("asset-price") == "asset_price"
+        assert calls == ["AssetPrice", "asset-price"]
+        for value in (None, 123, ["column"]):
+            assert review.normalized(value) == original(str(value))
+        for number in range(5_000):
+            review.normalized(f"column-{number}")
+        assert review._normalized_text.cache_info().currsize == 4096
+    finally:
+        review._normalized_text.cache_clear()
+
+
+def test_record_rendering_resolves_only_passing_checks(monkeypatch):
+    payload = {"id": "one", "signed": "yes", "title": "Keep"}
+    failed = {"id": "failed", "recordId": "one", "table": "feed", "field": "signed", "pointer": [0, "signed"],
+              "reason": "Invalid boolean", "checks": [], "editable": True}
+    checks = [{"json_id": "one", "field": "signed", "status": "FAIL"},
+              {"json_id": "one", "field": "title", "status": "PASS"}]
+    original = review.resolve_field
+    calls = []
+
+    def counted(record, field, mode):
+        calls.append(field)
+        return original(record, field, mode)
+
+    monkeypatch.setattr(review, "resolve_field", counted)
+    result = review.build_records([("feed", [0], payload)], [failed], {"rows": checks}, "check", "all", None)
+    assert calls == ["title"]
+    assert result[0]["failedCount"] == 1
+    assert result[0]["passedCount"] == 1
+    assert result[0]["fields"][1]["status"] == "FAILED"
+    assert result[0]["fields"][2]["status"] == "PASSED"
+    assert "status" not in failed
+
+
+@pytest.mark.parametrize("mode", ["input", "check", "database"])
+def test_streamed_review_preserves_all_fields_findings_and_source(tmp_path, monkeypatch, mode):
+    payload = [{"id": "bad-id", "signed": "yes", "title": "Keep this", "asset_price": [{"amount": 2.0}]}]
+    issues = [issue()] if mode == "input" else [{"json_id": "bad-id", "field": "signed", "status": "FAIL", "actual": "yes", "expected": True}]
+    source, index, expected = prepare(tmp_path, payload, issues, mode)
+    evidence = tmp_path / "evidence.json"
+    original = source.read_bytes(), evidence.read_bytes()
+    # The production path must not retain the expanded rows as one giant list.
+    monkeypatch.setattr(review, "build_records", lambda *_a: pytest.fail("Expanded review was materialized in memory"))
+    metadata = review.prepare(source, evidence, mode, tmp_path / "streamed.json", stream=True)
+    assert "records" not in metadata
+    assert json.loads((tmp_path / "streamed.json").read_text()) == expected
+    assert (source.read_bytes(), evidence.read_bytes()) == original
+
+
+def test_streamed_review_failure_keeps_previous_complete_index(tmp_path, monkeypatch):
+    source, index, _ = prepare(tmp_path, [{"id": "bad-id", "signed": "yes"}], [issue()])
+    before = index.read_bytes()
+
+    def interrupted(*_args):
+        yield {"id": "partially-written-row"}
+        raise OSError("simulated interrupted write")
+
+    monkeypatch.setattr(review, "iter_records", interrupted)
+    with pytest.raises(OSError, match="interrupted write"):
+        review.prepare(source, tmp_path / "evidence.json", "input", index, stream=True)
+    assert index.read_bytes() == before
+    assert not index.with_suffix(".json.tmp").exists()
+
+
 def test_legacy_native_findings_gain_exact_origins_without_changing_original_evidence(tmp_path):
     payload = [{"ID": "record-1", "asset_type": "Card", "asset_price": [{"amount": 100}]}]
     source = tmp_path / "feed.json"; source.write_text(json.dumps(payload))

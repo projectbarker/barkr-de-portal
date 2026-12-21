@@ -97,6 +97,7 @@ def _consolidate_issues(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Combine identical key/issue pairs and collect their affected IDs."""
     consolidated: list[dict[str, Any]] = []
     by_signature: dict[tuple[str, str], dict[str, Any]] = {}
+    seen_ids: dict[tuple[str, str], set[str]] = {}
 
     for issue in issues:
         signature = (issue["problematic_key"], issue["issue"])
@@ -108,10 +109,15 @@ def _consolidate_issues(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "affected_ids": [],
             }
             by_signature[signature] = entry
+            seen_ids[signature] = set()
             consolidated.append(entry)
 
+        # IDs come from _issue as strings. Keep their first-seen report order,
+        # but avoid scanning an ever-growing list for every affected record.
+        entry_ids = seen_ids[signature]
         for affected_id in issue["affected_ids"]:
-            if affected_id not in entry["affected_ids"]:
+            if affected_id not in entry_ids:
+                entry_ids.add(affected_id)
                 entry["affected_ids"].append(affected_id)
 
     return consolidated

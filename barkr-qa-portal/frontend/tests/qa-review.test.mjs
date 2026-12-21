@@ -32,6 +32,41 @@ function setup(api = async () => data()) {
   return {page, portal, navigation};
 }
 
+test('a preparing review polls automatically and exposes the completed review without rerunning the pipeline', async () => {
+  const calls = []; let poll;
+  const originalTimer = context.setTimeout;
+  context.setTimeout = callback => { poll = callback; return 0; };
+  const {page} = setup(async (url, options) => {
+    calls.push({url, options});
+    return calls.length === 1 ? {preparing: true, runId: 'RUN-FAIL', message: 'Preparing the large review'} : data();
+  });
+  try {
+    page.query = 'record-1'; page.statusFilter = 'FAILED';
+    await page.load(2);
+    assert.equal(page.error(), ''); assert.equal(page.loading(), true);
+    assert.equal(page.preparationMessage(), 'Preparing the large review'); assert.equal(page.data(), null);
+    assert.equal(typeof poll, 'function');
+    poll(); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(page.loading(), false); assert.equal(page.preparationMessage(), '');
+    assert.equal(page.data().records[0].recordId, 'record-1');
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every(call => /\/review\?page=2&query=record-1&status=FAILED$/.test(call.url) && !call.options));
+  } finally { page.ngOnDestroy(); context.setTimeout = originalTimer; }
+});
+
+test('leaving QA Review prevents an in-flight preparation response from restarting polling', async () => {
+  let respond; let scheduled = 0;
+  const originalTimer = context.setTimeout;
+  context.setTimeout = () => { scheduled++; return 0; };
+  const {page} = setup(() => new Promise(resolve => { respond = resolve; }));
+  try {
+    const request = page.load(); page.ngOnDestroy();
+    respond({preparing: true, runId: 'RUN-FAIL', message: 'Preparing'});
+    await request;
+    assert.equal(scheduled, 0); assert.equal(page.data(), null);
+  } finally { context.setTimeout = originalTimer; }
+});
+
 test('boolean and number corrections retain their JSON types', () => {
   const {page} = setup();
   const finding = row();
@@ -334,4 +369,51 @@ test('opens row 2 and other dropdowns while preserving corrections across rows',
   assert.equal(changes.length, 2);
   assert.equal(changes.find(change => change.id === 'field-1').value, 'row one fix');
   assert.equal(changes.find(change => change.id === 'field-2').value, 'row two fix');
+});
+
+test('QA Review resumes failed checks in the same run and opens the run monitor', async () => {
+  const calls = [];
+  const {page, portal, navigation} = setup(async (url, options) => {
+    calls.push({url, method: options?.method});
+    return {id: 'RUN-FAIL', mode: 'check', status: 'QUEUED'};
+  });
+  page.run = {id: 'RUN-FAIL', status: 'FAILED', mode: 'check', resume: {available: true, stage: 'qa', label: 'Automated Database QA'}};
+  page.data.set(data());
+  assert.equal(page.canResume(), true);
+  assert.match(page.resumeHelp(), /Database loading is not repeated/);
+  await page.resume();
+  assert.deepEqual(calls, [{url: '/runs/RUN-FAIL/resume', method: 'POST'}]);
+  assert.equal(portal.selected().id, 'RUN-FAIL');
+  assert.equal(JSON.stringify(navigation), JSON.stringify([['/runs', 'RUN-FAIL']]));
+  assert.equal(page.busy(), '');
+});
+
+test('QA Review cannot resume past corrections, a missing checkpoint, permissions or another active run', async () => {
+  const calls = [];
+  const {page, portal} = setup(async url => {calls.push(url);});
+  page.run.resume = {available: true, stage: 'qa', label: 'Automated Database QA'};
+  page.data.set(data());
+  for (const block of ['corrections', 'dirty', 'checkpoint', 'permission', 'active', 'loading']) {
+    page.data.set(data(block === 'corrections' ? 1 : 0));
+    page.pending.set(block === 'dirty' ? {'field-1': {type: 'string', text: 'edited'}} : {});
+    page.run.resume.available = block !== 'checkpoint';
+    portal.canRun = () => block !== 'permission';
+    portal.active.set(block === 'active' ? {id: 'RUN-OTHER'} : undefined);
+    page.loading.set(block === 'loading');
+    assert.equal(page.canResume(), false, block);
+    if (block === 'corrections') assert.match(page.resumeHelp(), /Saved corrections require Rerun QA/);
+    await page.resume();
+  }
+  assert.deepEqual(calls, []);
+});
+
+test('a refused QA Review resume keeps the review open and displays the reason', async () => {
+  const {page, navigation} = setup(async () => {throw new Error('Saved SOT result is unavailable.');});
+  page.run.resume = {available: true, stage: 'qa', label: 'Automated Database QA'};
+  page.data.set(data());
+  await page.resume();
+  assert.equal(page.error(), 'Saved SOT result is unavailable.');
+  assert.equal(page.busy(), '');
+  assert.equal(page.data().runId, 'RUN-FAIL');
+  assert.deepEqual(navigation, []);
 });

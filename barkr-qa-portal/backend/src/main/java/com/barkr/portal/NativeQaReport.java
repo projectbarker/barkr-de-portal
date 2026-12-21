@@ -183,7 +183,20 @@ final class NativeQaReport {
         if (row < 0 || row >= index.findings().size()) throw new IllegalArgumentException("Finding is outside the report.");
         return index.findings().get(row);
     }
+    List<String> columnIssues(Path source, String field, String expectedVersion) throws IOException {
+        Index index = index(source, cache(source));
+        if (!index.key().equals(expectedVersion)) throw new IllegalArgumentException("The report changed. Reopen its preview before reviewing columns.");
+        return index.findings().stream().filter(finding -> finding.problematicKey().equals(field)).map(Finding::issue).distinct().toList();
+    }
     private String suffix(Set<String> ignored) { return ignored.isEmpty() ? "" : "-review-" + MappingService.hash(String.join(",", new TreeSet<>(ignored)).getBytes(StandardCharsets.UTF_8)).substring(0, 20); }
+    Path acceptedJson(Path source, Set<String> accepted) throws IOException {
+        Set<String> excluded = new HashSet<>();
+        for (Finding finding : index(source, cache(source)).findings()) {
+            String key = IssueIgnoreStore.key(finding.problematicKey(), finding.issue());
+            if (!accepted.contains(key)) excluded.add(key);
+        }
+        return filteredJson(source, excluded);
+    }
     Path filteredJson(Path source, Set<String> ignored) throws IOException {
         if (ignored.isEmpty()) return source;
         Index index = index(source, cache(source)); Path target = cache(source).resolve("native-reviewed-" + index.key() + suffix(ignored) + ".json");

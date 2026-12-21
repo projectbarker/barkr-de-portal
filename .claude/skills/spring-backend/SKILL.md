@@ -14,7 +14,7 @@ starting Python processes. No database of its own: all portal state is JSON file
 
 | Layer | Classes |
 |---|---|
-| Controllers | `PortalController` (`/api`: health, runs, sources, listings preview, reports, configuration), `ReviewController` (`/api/runs/{id}`: review, corrections, rerun, corrected-file), `AuthController` (`/api/auth`: session, setup, users), `DatabaseConfigurationController`, `MappingController` (`/api/configuration/...`), `SpaController` (forwards Angular routes to `index.html`) |
+| Controllers | `PortalController` (`/api`: health, runs (including cancel, restart and resume), sources, listings preview, reports, configuration), `ReviewController` (`/api/runs/{id}`: review, corrections, rerun, corrected-file), `AuthController` (`/api/auth`: session, setup, users), `DatabaseConfigurationController`, `MappingController` (`/api/configuration/...`), `SpaController` (forwards Angular routes to `index.html`) |
 | Services | `QaService` (runs, reports, the bridge process), `ReviewService` (QA review, corrections, rerun via `review_tools.py`), `DatabaseConfigurationService` (`bridge/database_settings.py`), `MappingService`, `PortalUsers` |
 | Helpers | `RunStateStore`, `IssueIgnoreStore`, `ListingPreview`, `ReviewIndexReader`, `NativeQaReport`, `LegacyReviewOrigins`, `IgnoredReview` |
 | Security and web | `PortalSecurity`, `PipelineAccess`, `RequestBoundary`, `UploadConfiguration` |

@@ -14,6 +14,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 PROTOCOL = sys.stdout
+# A stopped run may resume at these stages; each skips only a completed SOT validation.
+RESUME_POINTS = {"check": ("push", "qa"), "input": ("qa",)}
+SOT_RESULT = "sot_gate.json"
+SOT_DETAIL_KEYS = {"issues", "ignored_issues", "original_issues", "review_records"}
 
 
 def emit(kind, **data):
@@ -159,34 +163,128 @@ def push_to_database(root, output, batch):
         raise
 
 
+def apply_accepted_findings(args, report, output):
+    """Exclude reviewed columns from SOT blocking in this file's rerun lineage.
+
+    Both value and column-structure findings are accepted for a reviewed column.
+    Other columns and unreadable/empty input stay blocking. Raw evidence is kept.
+    """
+    snapshot = getattr(args, "accepted_findings_file", None)
+    if not snapshot:
+        return
+    entries = json.loads(Path(snapshot).read_text(encoding="utf-8"))
+    if not isinstance(entries, list):
+        raise ValueError("Invalid accepted-findings snapshot.")
+    accepted_columns = set()
+    for entry in entries:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("problematic_key"), str)
+                or not isinstance(entry.get("issue"), str) or not isinstance(entry.get("affected_ids"), list)
+                or any(not isinstance(identifier, str) for identifier in entry["affected_ids"])):
+            raise ValueError("Invalid accepted finding.")
+        field = entry["problematic_key"]
+        if field.strip() and not field.startswith("$"):
+            accepted_columns.add(field)
+    ignored, active = [], []
+    applied = set()
+    for row in report["issues"]:
+        signature = (row.get("native_key"), row.get("native_issue"))
+        if (signature[0] in accepted_columns and isinstance(signature[1], str)
+                and row.get("rule_id") in {"SOT-VALUE", "SOT-STRUCTURE"}):
+            ignored.append({**row, "status": "IGNORED", "severity": "WARNING"})
+            applied.add(signature)
+        else:
+            active.append(row)
+    report["issues"] = active
+    report["ignored_issues"] = ignored
+    report["ignored_count"] = len(ignored)
+    report["ignored_groups"] = len(applied)
+    report["ignored_columns"] = sorted({field for field, _ in applied})
+    if ignored:
+        report["status"] = "FAIL" if active else "WARNING"
+        report.pop("failure_summary", None)
+        from sot_checker.reporting import DETAIL_FIELDS, csv_row
+        write_csv(output / "sot_ignored.csv", (csv_row(row) for row in ignored), DETAIL_FIELDS)
+        emit("log", message=f"QA accepted {len(report['ignored_columns'])} SOT columns for this rerun; {len(ignored)} findings marked IGNORED; {len(active)} findings remain active.")
+    temporary = output / "applied_ignores.json.tmp"
+    temporary.write_text(json.dumps([{"problematic_key": field, "issue": issue} for field, issue in sorted(applied)]), encoding="utf-8")
+    os.replace(temporary, output / "applied_ignores.json")
+
+
+def sot_fingerprint(args, input_path):
+    """Everything the SOT verdict depends on, including this run's accepted findings."""
+    from sot_checker.checker import fingerprint
+    result = fingerprint(input_path, database_schema=getattr(args, "sot_schema", None))
+    accepted = getattr(args, "accepted_findings_file", None)
+    result["accepted_findings_sha256"] = hashlib.sha256(Path(accepted).read_bytes()).hexdigest() if accepted else None
+    return result
+
+
+def save_sot_result(args, output, report, fingerprint):
+    """Keep a passed SOT verdict so a stopped run can resume without repeating the check."""
+    result = {"format": 1, "run_id": args.run_id, "mode": args.mode, "status": report["status"],
+              "fingerprint": fingerprint, "report": {k: v for k, v in report.items() if k not in SOT_DETAIL_KEYS}}
+    temporary = output / (SOT_RESULT + ".tmp")
+    temporary.write_text(json.dumps(result, default=str), encoding="utf-8")
+    os.replace(temporary, output / SOT_RESULT)
+
+
+def resume_sot_result(args, output, input_path):
+    """Reuse this run's saved SOT pass, only while the source, rules and checker are unchanged."""
+    path = output / SOT_RESULT
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ValueError("This run has no saved SOT validation result to reuse. Rerun it from the start.") from None
+    if (not isinstance(saved, dict) or saved.get("format") != 1 or saved.get("run_id") != args.run_id
+            or saved.get("mode") != args.mode or saved.get("status") not in {"PASS", "WARNING"}
+            or not isinstance(saved.get("report"), dict)):
+        raise ValueError("This run's saved SOT validation result cannot be reused. Rerun it from the start.")
+    if saved.get("fingerprint") != sot_fingerprint(args, input_path):
+        # The verdict no longer describes this source and these rules, so stop offering it.
+        path.unlink(missing_ok=True)
+        raise ValueError("The source file, SOT rules or SOT checker changed after this run's SOT validation. Rerun it from the start.")
+    # This attempt writes its own outcome; the stopped attempt's error row must not reach its reports.
+    (output / "execution_failure.csv").unlink(missing_ok=True)
+    emit("log", message="Resuming: reusing this run's SOT validation result; the source file, SOT rules and checker are unchanged.")
+    return saved["report"]
+
+
 def sot_gate(args, root, output, input_path, started):
     """Fail closed before any QA validator or database connection is started."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from sot_checker.checker import check_sot_json
     stage("sot", "RUNNING", "Checking the complete JSON against its SOT datatypes and rules")
+    try:
+        fingerprint = sot_fingerprint(args, input_path)
+    except OSError:
+        fingerprint = None  # The check reports the unreadable input; this run just cannot be resumed.
     report = check_sot_json(input_path, output / "sot_report.json", project=root,
                             database_schema=getattr(args, "sot_schema", None))
+    apply_accepted_findings(args, report, output)
     rows = report["issues"]
     from sot_checker.reporting import write_reports
     write_reports(output, report)
     if report["status"] in {"PASS", "WARNING"}:
-        warning_count = len(report.get("warnings", []))
+        if fingerprint is not None:
+            save_sot_result(args, output, report, fingerprint)
+        warning_count = len(report.get("warnings", [])) + report.get("ignored_groups", 0)
         next_stage = "database loading" if args.mode == "check" else "automated JSON QA"
-        stage("sot", "WARNING" if warning_count else "PASSED", f"{report['records']} records passed SOT validation; {warning_count} warnings; starting {next_stage}")
+        accepted = f"QA accepted {len(report.get('ignored_columns', []))} ignored columns; " if report.get("ignored_count") else ""
+        stage("sot", "WARNING" if warning_count else "PASSED", f"{report['records']} records; {accepted}no active SOT failures; {report.get('ignored_count', 0)} accepted findings; {warning_count} warnings; starting {next_stage}")
         return report
     stage("sot", "FAILED", f"{len(rows)} SOT findings; automated QA blocked")
     stage("push" if args.mode == "check" else "connection", "SKIPPED", "SOT validation failed")
     stage("qa", "SKIPPED", "SOT validation failed")
     stage("reports", "RUNNING", "Writing SOT failure evidence")
-    counts = {"records": report["records"], "checks": report["checks"], "passed": 0, "failed": len(rows), "warnings": len(report.get("warnings", []))}
+    counts = {"records": report["records"], "checks": report["checks"], "passed": 0, "failed": len(rows), "warnings": len(report.get("warnings", [])) + report.get("ignored_groups", 0), "ignored": report.get("ignored_count", 0)}
     summary = {"status": "FAIL", "checks_executed": report["checks"], "validator_errors": []}
     if args.mode == "input":
-        evidence = {"summary": summary, "issues": rows, "validators": [], "sot_report": {k: v for k, v in report.items() if k not in {"issues", "original_issues", "review_records"}},
+        evidence = {"summary": summary, "issues": rows + report.get("ignored_issues", []), "validators": [], "sot_report": {k: v for k, v in report.items() if k not in {"issues", "ignored_issues", "original_issues", "review_records"}},
                     "review_records": report["review_records"]}
     else:
         evidence = {"rows": [{**row, "json_id": row["record_id"], "field": row["column_name"],
-                              "table": row["table_name"]} for row in rows], "queries": [],
-                    "sot_report": {k: v for k, v in report.items() if k not in {"issues", "original_issues", "review_records"}}}
+                              "table": row["table_name"]} for row in rows + report.get("ignored_issues", [])], "queries": [],
+                    "sot_report": {k: v for k, v in report.items() if k not in {"issues", "ignored_issues", "original_issues", "review_records"}}}
     (output / "evidence.json").write_text(json.dumps(evidence, indent=2, default=str), encoding="utf-8")
     summary_row = {"run_id": args.run_id, "json_filename": input_path.name, "mode": args.mode, "asset_type": args.asset,
                    "start_time": started, "end_time": datetime.now(timezone.utc).isoformat(), "status": "FAILED", **counts}
@@ -209,6 +307,9 @@ def run(args):
     os.environ["PGOPTIONS"] = "-c default_transaction_read_only=on -c statement_timeout=120000"
     started = datetime.now(timezone.utc).isoformat()
     input_path = Path(args.file).resolve() if args.file else None
+    resume_from = getattr(args, "resume_from", None)
+    if resume_from and resume_from not in RESUME_POINTS.get(args.mode, ()):
+        raise ValueError("This run cannot be resumed at that stage. Rerun it from the start.")
     stage("validation", "RUNNING", "Inspecting the selected source")
     if args.mode == "load":
         sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -228,9 +329,12 @@ def run(args):
         if input_path is None:
             raise ValueError("Select or upload a JSON file.")
         stage("validation", "PASSED", "JSON source selected")
-        sot_report = sot_gate(args, root, output, input_path, started)
-        if not sot_report:
-            return
+        if resume_from:
+            sot_report = resume_sot_result(args, output, input_path)
+        else:
+            sot_report = sot_gate(args, root, output, input_path, started)
+            if not sot_report:
+                return
     if args.mode == "input":
         if input_path is None:
             raise ValueError("Select or upload a JSON file.")
@@ -285,7 +389,11 @@ def run(args):
             emit("counts", records=records_total)
         stage("validation", "PASSED", f"{records_total} expected records" if batches else "Database discovery selected")
         if args.mode == "check":
-            config = push_to_database(root, output, batches[0])
+            if resume_from == "qa":
+                emit("log", message="The stopped attempt finished loading these records, so none are pushed again.")
+                config = load_config(root)
+            else:
+                config = push_to_database(root, output, batches[0])
             stage("qa", "RUNNING", "Connecting for read-only verification of the loaded records")
         else:
             stage("connection", "RUNNING", "Connecting to configured PostgreSQL database")
@@ -330,10 +438,11 @@ def run(args):
         write_csv(output / "database_qa.csv", rows, fields)
         evidence = {"rows": rows, "queries": verification.queries, "records_found": verification.records_found, "missing_records": verification.missing_records, "source_json_available": args.mode == "check", "rules_sha256": digest}
     if sot_report is not None:
-        counts["warnings"] += len(sot_report.get("warnings", []))
+        counts["ignored"] = sot_report.get("ignored_count", 0)
+        counts["warnings"] += len(sot_report.get("warnings", [])) + sot_report.get("ignored_groups", 0)
         if counts["warnings"] and result == "PASSED":
             result = "WARNING"
-        evidence["sot_report"] = {k: v for k, v in sot_report.items() if k not in {"issues", "original_issues", "review_records"}}
+        evidence["sot_report"] = {k: v for k, v in sot_report.items() if k not in {"issues", "ignored_issues", "original_issues", "review_records"}}
     if database_name is not None:
         evidence["database_name"] = database_name
     (output / "evidence.json").write_text(json.dumps(evidence, indent=2, default=str), encoding="utf-8")
@@ -359,6 +468,8 @@ def main():
     parser.add_argument("--balanced", action="store_true")
     parser.add_argument("--selection-file", help="Portal-owned snapshot for repeating the same database record selection")
     parser.add_argument("--listing-rows-file", help="Portal-owned list of one-based source row numbers to load")
+    parser.add_argument("--accepted-findings-file", help="Portal-owned accepted finding and affected-ID snapshot for a rerun")
+    parser.add_argument("--resume-from", choices=("push", "qa"), help="Portal-owned: continue a stopped run at this stage, reusing its saved SOT result")
     parser.add_argument("--sot-schema", help="Schema SQL for the SOT gate; defaults to sot_checker/SOT_Guidelines/barkr-unified-db-dev.sql")
     args = parser.parse_args()
     sys.stdout = sys.stderr = LogStream()

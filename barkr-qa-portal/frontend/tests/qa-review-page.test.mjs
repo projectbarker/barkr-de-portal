@@ -16,7 +16,7 @@ const context = vm.createContext({inject, signal, computed, Portal: TestPortal, 
 vm.runInContext(javascript + '\nglobalThis.Component = QaReviewPage;', context);
 const run = (id, mode = 'input', status = 'FAILED', startedAt = '2026-12-04T08:00:00Z') => ({id, mode, status, startedAt, asset: 'card', filename: id + '.json'});
 function setup(runs, selected = null, query = '') {
-  const portal = {runs: signal(runs), selected: signal(selected), asset: value => value};
+  const portal = {runs: signal(runs), reports: signal([]), selected: signal(selected), asset: value => value};
   const navigation = []; let queryChanged; let unsubscribed = false;
   const route = {queryParamMap: {subscribe: handler => {queryChanged = handler; handler(new Map([['run', query]])); return {unsubscribe: () => unsubscribed = true};}}};
   const router = {navigate: async (...args) => navigation.push(args)};
@@ -50,4 +50,17 @@ test('switching executions updates the shareable URL and is blocked while correc
 
 test('an empty workspace has no arbitrary review or selectable execution', () => {
   const {page} = setup([]); assert.equal(page.run(), null); assert.equal(page.options().length, 0);
+});
+
+test('reports follow the reviewed execution, independently of the selected history run or review preparation', () => {
+  const {page, portal, query} = setup([run('ONE'), run('TWO')], run('ONE'), 'TWO');
+  portal.reports.set([{id: 'one-summary', runId: 'ONE'}, {id: 'two-detail', runId: 'TWO', hasJson: true}, {id: 'two-summary', runId: 'TWO'}]);
+  assert.equal(page.review, undefined);
+  assert.equal(page.reports().map(report => report.id).join(','), 'two-detail,two-summary');
+  query('ONE');
+  assert.equal(page.reports().map(report => report.id).join(','), 'one-summary');
+  portal.reports.set([{id: 'one-new', runId: 'ONE'}]);
+  assert.equal(page.reports()[0].id, 'one-new');
+  query('MISSING'); assert.equal(page.reports().length, 0);
+  page.ngOnDestroy();
 });

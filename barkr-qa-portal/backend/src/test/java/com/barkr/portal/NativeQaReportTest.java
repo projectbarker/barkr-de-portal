@@ -18,6 +18,16 @@ class NativeQaReportTest {
     final ObjectMapper json = new ObjectMapper();
     final NativeQaReport view = new NativeQaReport(json);
 
+    @Test void rerunSnapshotContainsOnlyAcceptedFindingGroupsWithTheirAffectedIds() throws Exception {
+        ArrayNode rows = json.createArrayNode().add(entry("price", "Accepted datatype", 3001)).add(entry("price", "Other failure", 2));
+        Path original = source(rows);
+        byte[] before = Files.readAllBytes(original);
+        var exported = json.readTree(view.acceptedJson(original, java.util.Set.of(IssueIgnoreStore.key("price", "Accepted datatype"))).toFile());
+        assertEquals(1, exported.size());
+        assertEquals(rows.get(0), exported.get(0));
+        assertArrayEquals(before, Files.readAllBytes(original));
+    }
+
     private ObjectNode entry(String key, String issue, int count) {
         ObjectNode row = json.createObjectNode().put("problematic_key", key).put("issue", issue);
         ArrayNode ids = row.putArray("affected_ids");

@@ -14,7 +14,10 @@ import java.nio.file.Path;
 public class ReviewController {
     private final ReviewService reviews;
     public ReviewController(ReviewService reviews) { this.reviews = reviews; }
-    @GetMapping("/review") public ObjectNode review(@PathVariable String id, @RequestParam(defaultValue = "") String query, @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "all") String status) throws IOException { return reviews.review(id, query, page, status); }
+    @GetMapping("/review") public ResponseEntity<ObjectNode> review(@PathVariable String id, @RequestParam(defaultValue = "") String query, @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "all") String status) throws IOException {
+        ObjectNode result = reviews.reviewAsync(id, query, page, status);
+        return result.path("preparing").asBoolean() ? ResponseEntity.accepted().header("Retry-After", "2").body(result) : ResponseEntity.ok(result);
+    }
     @PutMapping("/corrections") public ObjectNode save(@PathVariable String id, @RequestBody JsonNode body) throws IOException { return reviews.save(id, body); }
     @PostMapping("/rerun") @ResponseStatus(HttpStatus.ACCEPTED)
     public ObjectNode rerun(@PathVariable String id, @RequestBody JsonNode body) throws IOException { return reviews.rerun(id, body.path("version").asInt(0)); }

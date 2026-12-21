@@ -18,12 +18,14 @@ import static org.junit.jupiter.api.Assertions.*;
 class QaServiceTest {
     @TempDir Path temporary;
 
-    private QaService service() throws Exception {
+    private QaService service() throws Exception { return service("# test bridge"); }
+
+    private QaService service(String bridge) throws Exception {
         Path project = temporary.resolve("engine");
         Files.createDirectories(project.resolve("reports"));
         Files.createDirectories(project.resolve("input"));
         Files.writeString(project.resolve("main.py"), "# test engine");
-        Files.writeString(temporary.resolve("bridge.py"), "# test bridge");
+        Files.writeString(temporary.resolve("bridge.py"), bridge);
         return new QaService(new ObjectMapper(), project.toString(), temporary.resolve("runtime").toString(), temporary.resolve("bridge.py").toString(), "python", 30, 1024);
     }
 
@@ -290,7 +292,7 @@ class QaServiceTest {
             var summaryReport = reports.stream().filter(r -> r.path("type").asText().equals("Run summary")).findFirst().orElseThrow();
             assertFalse(summaryReport.path("hasJson").asBoolean());
             assertThrows(ResponseStatusException.class, () -> close.value.jsonReportPath(summaryReport.path("id").asText()));
-            assertTrue(report.path("name").asText().endsWith("_detailed_report.csv"));
+            assertTrue(report.path("name").asText().endsWith("_sot_report.csv"));
             var preview = close.value.preview(report.path("id").asText());
             assertEquals("native_qa_report", preview.path("kind").asText());
             assertEquals("problematic_key", preview.path("columns").get(0).asText());
@@ -306,6 +308,66 @@ class QaServiceTest {
         }
         assertArrayEquals(before, Files.readAllBytes(original));
         assertArrayEquals(oldCsv, Files.readAllBytes(generatedCsv));
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"database_qa.csv", "qa_findings.csv", "execution_failure.csv"})
+    void laterStageFailuresRemainVisibleAndDownloadableAfterAllSotFindingsAreIgnored(String stageName) throws Exception {
+        Path dir = temporary.resolve("runtime/RUN-STAGES"), artifacts = dir.resolve("artifacts");
+        Files.createDirectories(artifacts);
+        Files.writeString(dir.resolve("run.json"), "{\"id\":\"RUN-STAGES\",\"filename\":\"artwork.json\",\"mode\":\"check\",\"asset\":\"artwork\",\"status\":\"FAILED\",\"stages\":[],\"logs\":[]}");
+        Files.writeString(artifacts.resolve("sot_report_original_issues.json"), "[{\"problematic_key\":\"data_source\",\"issue\":\"Invalid source\",\"affected_ids\":[\"failed-0\"]}]");
+        Files.writeString(artifacts.resolve("run_summary.csv"), "status,failed\nFAILED,10\n");
+        Files.writeString(artifacts.resolve("detailed_report.csv"), "stage,status\nSOT,IGNORED\n");
+        StringBuilder csv = new StringBuilder("json_id,field,status,expected_value,actual_value,reason\n");
+        ObjectMapper mapper = new ObjectMapper();
+        var evidenceRows = mapper.createArrayNode();
+        // Failures beyond the normal 100-row preview limit must still be shown first.
+        for (int i = 0; i < 130; i++) {
+            boolean failed = i >= 120;
+            String id = (failed ? "failed-" + (i - 120) : "passed-" + i), status = failed ? "FAIL" : "PASS";
+            csv.append(id).append(",data_source,").append(status).append(",auction,Auction,Database comparison\n");
+            evidenceRows.addObject().put("json_id", id).put("field", "data_source").put("status", status);
+        }
+        Path stagePath = artifacts.resolve(stageName), evidence = artifacts.resolve("evidence.json");
+        Files.writeString(stagePath, csv);
+        mapper.writeValue(evidence.toFile(), mapper.createObjectNode().set("rows", evidenceRows));
+        byte[] csvBefore = Files.readAllBytes(stagePath), jsonBefore = Files.readAllBytes(evidence);
+        try (var close = new ServiceCloser(service())) {
+            var qa = close.value;
+            var reports = qa.reports();
+            assertEquals(3, reports.size());
+            var sot = reports.stream().filter(r -> r.path("type").asText().equals("QA JSON report")).findFirst().orElseThrow();
+            String sotId = sot.path("id").asText();
+            var preview = qa.preview(sotId);
+            qa.ignoreFinding(sotId, 0, mapper.createObjectNode().put("sourceVersion", preview.path("sourceVersion").asText()).put("ignored", true));
+            assertEquals(0, qa.preview(sotId).path("activeCount").asInt());
+            assertEquals(0, mapper.readTree(qa.jsonReportPath(sotId).toFile()).size());
+
+            var stage = qa.reports().stream().filter(r -> r.path("name").asText().endsWith("_" + stageName)).findFirst().orElseThrow();
+            String reportId = stage.path("id").asText();
+            var actual = qa.preview(reportId);
+            assertEquals("stage_findings", actual.path("kind").asText());
+            assertEquals(stage.path("type"), actual.path("title"));
+            assertEquals(10, actual.path("findings").asInt());
+            assertEquals(130, actual.path("totalRows").asInt());
+            assertTrue(actual.path("truncated").asBoolean());
+            assertEquals(100, actual.path("rows").size());
+            assertEquals("status", actual.path("columns").get(0).asText());
+            assertEquals("json_id", actual.path("columns").get(1).asText());
+            assertEquals("FAIL", actual.path("rows").get(0).get(0).asText());
+            assertEquals("failed-0", actual.path("rows").get(0).get(1).asText());
+            assertEquals("failed-9", actual.path("rows").get(9).get(1).asText());
+            assertEquals("PASS", actual.path("rows").get(10).get(0).asText());
+            assertEquals("passed-0", actual.path("rows").get(10).get(1).asText());
+            assertArrayEquals(csvBefore, Files.readAllBytes(qa.reportPath(reportId)));
+            if (stageName.equals("execution_failure.csv")) assertFalse(stage.path("hasJson").asBoolean());
+            else {
+                assertTrue(stage.path("hasJson").asBoolean());
+                assertArrayEquals(jsonBefore, Files.readAllBytes(qa.jsonReportPath(reportId)));
+            }
+        }
+        assertArrayEquals(csvBefore, Files.readAllBytes(stagePath));
+        assertArrayEquals(jsonBefore, Files.readAllBytes(evidence));
     }
 
     @Test void databaseReportsUseStoredDatabaseAndActualCheckedCount() throws Exception {
@@ -347,6 +409,129 @@ class QaServiceTest {
         assertTrue(RequestBoundary.allowed("http://localhost:4200", request));
         assertFalse(RequestBoundary.allowed("https://untrusted.example", request));
         assertFalse(RequestBoundary.allowed("null", request));
+    }
+
+    /** Logs the arguments the portal passed, then finishes; stands in for qa_bridge.py. */
+    private static final String ECHO_BRIDGE = String.join("\n",
+            "import json, sys",
+            "print(json.dumps({'type': 'log', 'message': 'bridge ' + ' '.join(sys.argv[1:])}), flush=True)",
+            "print(json.dumps({'type': 'result', 'status': 'PASSED', 'counts': {'records': 5, 'checks': 1, 'passed': 1, 'failed': 0, 'warnings': 0}}), flush=True)");
+
+    /** A full-pipeline run whose SOT passed and whose loading then stopped, as when the database proxy is down. */
+    private Path stoppedRun(String id, String mode, String status, String pushStatus, String error, boolean savedSot) throws Exception {
+        Path dir = temporary.resolve("runtime").resolve(id);
+        Files.createDirectories(dir.resolve("artifacts"));
+        Files.createDirectories(dir.resolve("input"));
+        Files.createDirectories(dir.resolve("review"));
+        Files.writeString(dir.resolve("input/watch.json"), "[{\"ID\":\"one\",\"asset_type\":\"Watch\"}]");
+        Files.writeString(dir.resolve("review/index.json"), "{}");
+        if (savedSot) Files.writeString(dir.resolve("artifacts/sot_gate.json"), "{\"format\":1}");
+        var state = new ObjectMapper().createObjectNode().put("id", id).put("filename", "watch.json").put("mode", mode).put("asset", "watch")
+                .put("status", status).put("startedAt", "2026-12-21T11:57:05Z").put("completedAt", "2026-12-21T12:13:54Z").put("limit", 5);
+        if (error != null) state.put("error", error);
+        state.putObject("counts").put("records", 5).put("checks", 0).put("passed", 0).put("failed", 0).put("warnings", 0);
+        var stages = state.putArray("stages");
+        stages.addObject().put("id", "validation").put("label", "JSON file validation").put("status", "PASSED").put("message", "5 expected records");
+        stages.addObject().put("id", "sot").put("label", "SOT validation").put("status", "WARNING").put("message", "8873 warnings");
+        stages.addObject().put("id", "push").put("label", "Pushing data to DB").put("status", pushStatus);
+        stages.addObject().put("id", "qa").put("label", "Automated Database QA").put("status", "SKIPPED");
+        stages.addObject().put("id", "reports").put("label", "CSV report generation").put("status", "PASSED");
+        state.putArray("logs");
+        new ObjectMapper().writeValue(dir.resolve("run.json").toFile(), state);
+        return dir;
+    }
+
+    private static List<String> stageStatuses(com.fasterxml.jackson.databind.JsonNode run) {
+        List<String> statuses = new java.util.ArrayList<>();
+        run.path("stages").forEach(stage -> statuses.add(stage.path("status").asText()));
+        return statuses;
+    }
+
+    @Test void resumesAStoppedRunInPlaceFromTheStageThatStoppedAndKeepsItsSotResult() throws Exception {
+        Path dir = stoppedRun("RUN-STOP", "check", "FAILED", "FAILED", "Database connection is not ready.", true);
+        try (var close = new ServiceCloser(service(ECHO_BRIDGE))) {
+            QaService qa = close.value;
+            var details = qa.runDetails("RUN-STOP");
+            assertTrue(details.path("resume").path("available").asBoolean());
+            assertEquals("push", details.path("resume").path("stage").asText());
+            assertEquals("Pushing data to DB", details.path("resume").path("label").asText());
+            assertFalse(qa.getRun("RUN-STOP").has("resume"), "resume options are computed for Run Details, never stored");
+
+            var resumed = qa.resume("RUN-STOP");
+            assertEquals("RUN-STOP", resumed.path("id").asText());
+            assertEquals("QUEUED", resumed.path("status").asText());
+            assertFalse(resumed.has("error"));
+            assertFalse(resumed.has("completedAt"));
+            assertEquals(List.of("PENDING", "WARNING", "PENDING", "PENDING", "PENDING"), stageStatuses(resumed));
+            assertEquals("8873 warnings", resumed.path("stages").get(1).path("message").asText());
+            var previous = resumed.path("resumes").get(0);
+            assertEquals("push", previous.path("stage").asText());
+            assertEquals("Database connection is not ready.", previous.path("previousError").asText());
+            assertEquals("2026-12-21T12:13:54Z", previous.path("previousCompletedAt").asText());
+            assertFalse(Files.exists(dir.resolve("review/index.json")), "a review of the stopped attempt is rebuilt from the new results");
+            assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class, () -> qa.resume("RUN-STOP")).getStatusCode());
+
+            for (int wait = 0; wait < 300 && !qa.health().path("activeRun").isNull(); wait++) Thread.sleep(100);
+            var finished = qa.getRun("RUN-STOP");
+            assertEquals("PASSED", finished.path("status").asText());
+            assertEquals(1, qa.listRuns().size(), "resuming continues the same run");
+            String logs = finished.path("logs").toString();
+            assertTrue(logs.contains("--resume-from push"), logs);
+            assertTrue(logs.contains("--limit 5"), logs);
+            assertFalse(qa.runDetails("RUN-STOP").has("resume"));
+        }
+        assertEquals("PASSED", new ObjectMapper().readTree(dir.resolve("run.json").toFile()).path("status").asText());
+    }
+
+    @Test void resumeIsOfferedOnlyWhenAStoppedRunHasAFinishedSotResultToKeep() throws Exception {
+        stoppedRun("RUN-LOADED", "check", "FAILED", "PASSED", "QA connection dropped.", true);
+        stoppedRun("RUN-CANCEL", "check", "CANCELLED", "CANCELLED", null, true);
+        stoppedRun("RUN-LOCAL", "input", "FAILED", "SKIPPED", "Validator crashed.", true);
+        stoppedRun("RUN-OLD", "check", "FAILED", "FAILED", "Database connection is not ready.", false);
+        stoppedRun("RUN-DIRECT", "load", "FAILED", "FAILED", "OperationalError: connection refused", true);
+        stoppedRun("RUN-FINDINGS", "check", "FAILED", "PASSED", null, true);
+        Files.writeString(stoppedRun("RUN-EDITED", "check", "FAILED", "FAILED", "Database connection is not ready.", true).resolve("review/draft.json"), "{}");
+        try (var close = new ServiceCloser(service())) {
+            QaService qa = close.value;
+            assertEquals("qa", qa.runDetails("RUN-LOADED").path("resume").path("stage").asText(), "loading finished, so it is not repeated");
+            assertEquals("push", qa.runDetails("RUN-CANCEL").path("resume").path("stage").asText());
+            assertEquals("qa", qa.runDetails("RUN-LOCAL").path("resume").path("stage").asText());
+            assertEquals("qa", qa.runDetails("RUN-FINDINGS").path("resume").path("stage").asText(), "failed checks can be retried without repeating loading");
+            for (var expected : java.util.Map.of("RUN-OLD", "no reusable SOT result", "RUN-DIRECT", "Direct loading", "RUN-EDITED", "saved corrections").entrySet()) {
+                var resume = qa.runDetails(expected.getKey()).path("resume");
+                assertFalse(resume.path("available").asBoolean(true), expected.getKey());
+                assertTrue(resume.path("reason").asText().contains(expected.getValue()), resume.toString());
+                var refused = assertThrows(ResponseStatusException.class, () -> qa.resume(expected.getKey()));
+                assertEquals(HttpStatus.CONFLICT, refused.getStatusCode());
+                assertEquals("FAILED", qa.getRun(expected.getKey()).path("status").asText());
+            }
+            assertTrue(qa.health().path("activeRun").isNull());
+        }
+    }
+
+    @Test void completedQaFailuresResumeInPlaceAndExposeTheSameCheckpointToQaReview() throws Exception {
+        Path dir = stoppedRun("RUN-FINDINGS", "check", "FAILED", "PASSED", null, true);
+        ObjectMapper mapper = new ObjectMapper();
+        var state = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree(dir.resolve("run.json").toFile());
+        ((com.fasterxml.jackson.databind.node.ObjectNode) state.path("stages").get(3)).put("status", "FAILED").put("message", "266 checks; 10 failed or unverified");
+        state.putObject("counts").put("records", 5).put("checks", 266).put("passed", 256).put("failed", 10);
+        mapper.writeValue(dir.resolve("run.json").toFile(), state);
+        try (var close = new ServiceCloser(service(ECHO_BRIDGE))) {
+            QaService qa = close.value;
+            var details = qa.runDetails("RUN-FINDINGS");
+            assertFalse(details.has("error"));
+            assertTrue(details.path("resume").path("available").asBoolean());
+            assertEquals("qa", details.path("resume").path("stage").asText());
+            assertEquals(details.path("resume"), qa.listRuns().get(0).path("resume"), "QA Review receives the resume options from the run list");
+            var resumed = qa.resume("RUN-FINDINGS");
+            assertEquals(List.of("PENDING", "WARNING", "PASSED", "PENDING", "PENDING"), stageStatuses(resumed));
+            assertEquals("qa", resumed.path("resumes").get(0).path("stage").asText());
+            assertFalse(resumed.path("resumes").get(0).has("previousError"));
+            for (int wait = 0; wait < 300 && !qa.health().path("activeRun").isNull(); wait++) Thread.sleep(100);
+            assertEquals("PASSED", qa.getRun("RUN-FINDINGS").path("status").asText());
+            assertTrue(qa.getRun("RUN-FINDINGS").path("logs").toString().contains("--resume-from qa"));
+            assertEquals(1, qa.listRuns().size());
+        }
     }
 
     private static class ServiceCloser implements AutoCloseable {

@@ -40,6 +40,14 @@ the loader calls. Keep it that way.
 marks any non-terminal run `FAILED` ("The portal stopped before this execution
 completed"), unless `recoverCompletedLoad()` can prove a load finished from its
 `evidence.json` and `run_summary.csv`. Loading is never repeated automatically.
+A user may **resume** a stopped run (`POST /api/runs/{id}/resume`, `QaService.resume()`):
+the same run continues with `--resume-from push|qa`, reusing only a passed SOT
+validation. `sot_gate()` saves that pass to `artifacts/sot_gate.json` with a fingerprint
+(source, every SOT guideline file, schema, checker code, accepted findings);
+`resume_sot_result()` re-hashes and fails closed, deleting the file, on any change.
+Only `check` (at `push`, or `qa` once push PASSED) and `input` (at `qa`) resume; validation
+and every stage from the resume point run again. Resume deletes the stopped attempt's
+`execution_failure.csv` and `review/index.json`, and appends to `resumes[]` in `run.json`.
 
 ## Modes and stages
 
@@ -101,6 +109,7 @@ runtime/
     push_input/<asset>.json                   records handed to the loaders
     artifacts/                                bridge --output
       sot_report.json, sot_report_original_issues.json, evidence.json, rules_snapshot.json
+      sot_gate.json                         a passed SOT verdict + fingerprint, for resume
       sot_findings.csv, sot_warnings.csv, qa_findings.csv | database_qa.csv | load_results.csv
       run_summary.csv, detailed_report.csv    the two CSVs the portal exposes
     portal_reports/                           cached CSV presentation of the native report
@@ -122,6 +131,8 @@ checks: `python barkr-qa-portal/bridge/pipeline_reports.py barkr-qa-portal/runti
 - `POST /rerun` → `QaService.replay()`: a new run with `parentRunId`, `rootRunId`,
   `attempt + 1` and `correctionRevision`, same mode/asset/limit/selection. Database-mode
   reruns reuse `selection.json`. The parent keeps its status and reports.
+- `POST /restart` → `QaService.replay(id, null, 0)`: the same new-run rerun of the
+  retained source, without corrections; Run Details offers it for stopped runs.
 - Ignore decisions live in `review/ignored-issues.json` (`IssueIgnoreStore`) and only
   hide findings from previews and downloads; evidence is never rewritten.
 
