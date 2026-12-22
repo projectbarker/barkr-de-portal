@@ -457,7 +457,16 @@ class QaReviewPage {
       }</div><div class="execution-summary"><span>Records selected<strong>{{run.counts.records | number}}</strong></span><span>{{run.mode === 'load' ? 'Loaded' : 'Checks executed'}}<strong>{{(run.mode === 'load' ? run.counts.loaded || 0 : run.counts.checks) | number}}</strong></span><span>{{run.mode === 'load' ? 'Duplicates skipped' : 'Passed checks'}}<strong class="green-text">{{(run.mode === 'load' ? run.counts.skipped || 0 : run.counts.passed) | number}}</strong></span><span>{{run.mode === 'load' ? 'Failed records' : 'Findings'}}<strong [class.red-text]="run.counts.failed > 0">{{run.counts.failed | number}}</strong></span></div></div>
       @if (run.counts.warnings > 0) {<div class="sot-warning-notice" role="status"><ui-icon name="warning"/><div><strong>{{run.counts.warnings | number}} warnings</strong><p>Review the summary and detailed report below. Accepted historical source names do not block database QA.</p></div></div>}
       @if (run.mode === 'load' && run.counts.not_processed) {<div class="file-metadata">{{run.counts.not_processed | number}} records were not processed.</div>}
-      @if (run.status === 'FAILED' || run.status === 'CANCELLED') {<div class="error-box"><ui-icon name="warning"/><div><strong>{{run.status === 'CANCELLED' ? 'Execution cancelled' : run.error ? 'Execution stopped' : 'Pipeline failed'}}</strong>@if (run.error) {<p>{{run.error}}</p>}
+      @if (run.status === 'FAILED' || run.status === 'CANCELLED') {<div class="error-box" role="alert"><ui-icon name="warning"/><div>
+        @if (memoryFailure(run); as memory) {
+          <strong>{{memory.title}}</strong>
+          <p>{{memory.message}}</p>
+          @if (run.mode !== 'database') {<p>Try uploading a smaller JSON file containing only the listings you want to process.</p>}
+          @if (run.mode === 'check' || run.mode === 'input') {<p>The listing limit applies after full-file SOT validation. Selecting fewer listings still validates the entire uploaded file.</p>}
+          <p>For the full dataset, ask an administrator to increase server RAM or reduce the pipeline's memory usage. Rerunning the same file without a change may fail again.</p>
+        } @else {
+          <strong>{{run.status === 'CANCELLED' ? 'Execution cancelled' : run.error ? 'Execution stopped' : 'Pipeline failed'}}</strong>@if (run.error) {<p>{{failureMessage(run)}}</p>}
+        }
         @if (run.resume; as resume) {<div class="stopped-actions">
           <button type="button" class="button primary small" [disabled]="!canStart(run) || !resume.available" (click)="start(run, 'resume')"><ui-icon name="play"/> {{busy() === 'resume' ? 'Resuming…' : resume.available ? 'Resume from ' + resume.label : 'Resume'}}</button>
           <button type="button" class="button secondary small" [disabled]="!canStart(run)" (click)="start(run, 'restart')"><ui-icon name="refresh"/> {{busy() === 'restart' ? 'Starting…' : 'Rerun from start'}}</button>
@@ -475,6 +484,21 @@ class RunMonitor {
   p = inject(Portal); router = inject(Router);
   logsOpenFor = signal<string | null>(null);
   busy = signal<'' | 'resume' | 'restart'>('');
+  failureMessage(run: Run): string {
+    // Preserve the raw failure in run state and execution logs for troubleshooting.
+    return (run.error || '').replace(/\s*\(\s*exit(?:\s+code)?\s*[:=]?\s*[+-]?\d+\s*\)/gi, '').trim();
+  }
+  memoryFailure(run: Run): {title: string; message: string} | null {
+    if (run.status !== 'FAILED') return null;
+    const error = run.error || '';
+    const explicit = /\b(?:MemoryError|OutOfMemoryError)\b|\bout[- ]of[- ]memory\b/i.test(error);
+    // SIGKILL is commonly an OOM kill, but its exit code alone cannot prove the cause.
+    const killed = /\bexit\s+(?:137|-9)\b/i.test(error);
+    if (!explicit && !killed) return null;
+    return explicit
+      ? {title: 'Server ran out of memory', message: 'The QA process ran out of available server RAM and could not finish this run.'}
+      : {title: 'Likely server memory exhaustion', message: 'The operating system killed the QA process before it finished. This usually happens when the server runs out of available RAM.'};
+  }
   canStart(run: Run) { return !this.busy() && !this.p.active() && this.p.canRun(run.mode); }
   lastResume(run: Run) { return run.resumes?.length ? run.resumes[run.resumes.length - 1] : null; }
   actionHelp(run: Run) {

@@ -18,7 +18,7 @@ label, .field-label, .form-section-heading h3, .stage-content > strong { font-si
 .breadcrumb { font-size: 12px; }
 .topbar { height: 64px; }
 .connection { font-size: 10px; border-color: #ededed; border-radius: 7px; }
-main { padding-top: 30px; }
+main { padding-top: 30px; padding-bottom: 32px; }
 
 /* Sidebar uses only the portal's working destinations. */
 .sidebar { width: var(--sidebar); padding: 24px 12px 14px; background: #000; border-right: 1px solid #171717; }
