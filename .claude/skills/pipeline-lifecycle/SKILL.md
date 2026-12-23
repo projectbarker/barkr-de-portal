@@ -21,6 +21,10 @@ later stage run "anyway" — a QA PASS on records that failed to load is a false
 **2. SOT validates the whole file, selection applies afterwards.** Listing limits and
 individual row selections (`--limit`, `--listing-rows-file`) choose which records are
 loaded and verified, but the complete upload must pass SOT first.
+SOT decodes records incrementally and applies saved accepted-column decisions as
+each finding is produced. Large detail arrays are disk-backed sequences: iterate
+them or serialize with `sot_checker.streaming.write_json`, never `json.dumps` or
+`list(...)`. Native grouping uses local temporary SQLite, not the GCS FUSE mount.
 
 **3. The original upload is never rewritten.** It is copied once to
 `runtime/<id>/input/<name>`. Loader input goes to `push_input/<asset>.json`; corrections
@@ -133,8 +137,10 @@ checks: `python barkr-qa-portal/bridge/pipeline_reports.py barkr-qa-portal/runti
   reruns reuse `selection.json`. The parent keeps its status and reports.
 - `POST /restart` → `QaService.replay(id, null, 0)`: the same new-run rerun of the
   retained source, without corrections; Run Details offers it for stopped runs.
-- Ignore decisions live in `review/ignored-issues.json` (`IssueIgnoreStore`) and only
-  hide findings from previews and downloads; evidence is never rewritten.
+- Ignore decisions live in `review/ignored-issues.json` (`IssueIgnoreStore`). A
+  linked rerun snapshots them in `review/inherited-ignores.json` and applies those
+  columns during SOT validation. Raw evidence is retained, accepted findings are
+  counted as IGNORED, and unreadable/empty input or unaccepted columns still block.
 
 ## Production specifics
 
