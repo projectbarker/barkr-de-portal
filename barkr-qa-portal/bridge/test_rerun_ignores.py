@@ -200,3 +200,62 @@ def test_corrupt_acceptance_snapshot_fails_closed(tmp_path, bridge):
     snapshot.write_text('{"invalid":true}')
     with pytest.raises(ValueError, match="accepted-findings"):
         bridge.sot_gate(args, ROOT / "barkr-database-qa", output, source, "start")
+
+
+def test_large_rerun_applies_ignores_before_postprocessing_and_keeps_resume(tmp_path, bridge, monkeypatch):
+    import csv
+    from sot_checker.streaming import JsonRows
+
+    args, source, output, snapshot, native = fixture(tmp_path, bridge)
+    template = json.loads(source.read_text())[0]
+    source.write_text(json.dumps([{**template, "ID": f"invalid-id-{i}"} for i in range(350)]))
+    before = source.read_bytes()
+    publish = bridge.apply_accepted_findings
+
+    def already_classified(args, report, output):
+        assert report["issues"] == []
+        assert report["ignored_count"] == 350
+        assert isinstance(report["ignored_issues"], JsonRows)
+        assert "applied_ignores" in report
+        return publish(args, report, output)
+
+    monkeypatch.setattr(bridge, "apply_accepted_findings", already_classified)
+    report = bridge.sot_gate(args, ROOT / "barkr-database-qa", output, source, "start")
+    assert report["status"] == "WARNING" and report["ignored_columns"] == ["ID"]
+    with (output / "sot_ignored.csv").open(encoding="utf-8-sig", newline="") as handle:
+        assert sum(1 for row in csv.DictReader(handle) if row["status"] == "IGNORED") == 350
+    raw = json.loads((output / "sot_report_original_issues.json").read_text())
+    assert len(raw) == 350
+    assert raw[0]["affected_ids"] == ["invalid-id-0"]
+    assert raw[-1]["affected_ids"] == ["invalid-id-349"]
+    assert all(row["problematic_key"] == "ID" for row in raw)
+    resumed = bridge.resume_sot_result(args, output, source)
+    assert resumed["ignored_count"] == resumed["records"] == 350
+    assert "ignored_issues" not in resumed
+    assert source.read_bytes() == before
+    assert json.loads(snapshot.read_text()) == native
+
+
+def test_malformed_accepted_snapshot_is_rejected_before_validation(tmp_path, bridge):
+    args, source, output, snapshot, native = fixture(tmp_path, bridge)
+    snapshot.write_text(json.dumps(native) + " trailing")
+    with pytest.raises(ValueError, match="accepted-findings"):
+        bridge.sot_gate(args, ROOT / "barkr-database-qa", output, source, "start")
+    assert not (output / "sot_report.json").exists()
+
+
+@pytest.mark.parametrize("mode", ["input", "check"])
+def test_large_mixed_ignored_and_active_findings_keep_complete_failure_evidence(tmp_path, bridge, mode):
+    args, source, output, snapshot, native = fixture(tmp_path, bridge)
+    template = json.loads(source.read_text())[0]
+    records = [{**template, "ID": f"invalid-id-{i}"} for i in range(200)]
+    records[-1]["year_manufactured"] = "invalid-year"
+    source.write_text(json.dumps(records))
+    args.mode = mode
+    assert bridge.sot_gate(args, ROOT / "barkr-database-qa", output, source, "start") is False
+    evidence = json.loads((output / "evidence.json").read_text())
+    rows = evidence["issues" if mode == "input" else "rows"]
+    assert sum(row["status"] == "IGNORED" for row in rows) == 200
+    assert sum(row["status"] == "FAIL" for row in rows) == 2
+    assert bridge.events[-1]["counts"]["ignored"] == 200
+    assert bridge.events[-1]["counts"]["failed"] == 2

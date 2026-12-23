@@ -1,0 +1,37 @@
+{
+  "outputPath": "C:\\Users\\Globalco\\Desktop\\UI Based DE Pipeline\\outputs\\barkr_timeline_20261222\\Barkr_DE_Portal_Timeline_VM_CICD_Updated.xlsx",
+  "sourceHash": "d1413aecd03e1d011ebadd878889cf0b2b1253be424673aee2b69b5ddcf785d5",
+  "tasks": 33,
+  "preservedOriginalAssignees": true,
+  "preservedDueDates": true,
+  "sheets": [
+    "DE Portal Timeline",
+    "Deployment Flow"
+  ],
+  "evidence": [
+    {
+      "label": "Verified release",
+      "url": "https://github.com/projectbarker/barkr-de-portal/actions/runs/50862760877"
+    },
+    {
+      "label": "CI/CD workflow",
+      "url": "https://github.com/projectbarker/barkr-de-portal/blob/fd048237e3cd4af8dc3e8f0a8ffa0db9966be86b/.github/workflows/ci-cd.yml"
+    },
+    {
+      "label": "VM release script",
+      "url": "https://github.com/projectbarker/barkr-de-portal/blob/fd048237e3cd4af8dc3e8f0a8ffa0db9966be86b/infra/vm/deploy.sh"
+    },
+    {
+      "label": "VM services",
+      "url": "https://github.com/projectbarker/barkr-de-portal/blob/fd048237e3cd4af8dc3e8f0a8ffa0db9966be86b/infra/vm/compose.yaml"
+    },
+    {
+      "label": "Infrastructure setup",
+      "url": "https://github.com/projectbarker/barkr-de-portal/blob/fd048237e3cd4af8dc3e8f0a8ffa0db9966be86b/infra/gcp/bootstrap.sh"
+    },
+    {
+      "label": "Runtime file cache",
+      "url": "https://github.com/projectbarker/barkr-de-portal/blob/fd048237e3cd4af8dc3e8f0a8ffa0db9966be86b/infra/vm/gcsfuse.yaml"
+    }
+  ]
+}

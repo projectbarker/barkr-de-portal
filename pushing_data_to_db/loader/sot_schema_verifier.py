@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional, Union
 
 if __package__:
+    from .json_stream import InvalidRoot, iter_json_records
     from .source_policy import load_source_policy, source_decision, allowed_source_values
     from .db_schema_verifier import (
         DatabaseSchema,
@@ -25,6 +26,7 @@ if __package__:
         validate_database_record,
     )
 else:  # Preserve direct execution: python loader/sot_schema_verifier.py
+    from json_stream import InvalidRoot, iter_json_records
     from source_policy import load_source_policy, source_decision, allowed_source_values
     from db_schema_verifier import (  # type: ignore
         DatabaseSchema,
@@ -610,45 +612,25 @@ def verify_sot_json(
         source_policy = load_source_policy()
         parsed_database_schema = load_database_schema(database_schema_path)
         with input_path.open("r", encoding="utf-8-sig") as input_file:
-            data = json.load(
-                input_file,
-                object_pairs_hook=_TrackedDict,
-                parse_constant=_reject_nonstandard_number,
-            )
+            records = iter_json_records(input_file, object_pairs_hook=_TrackedDict,
+                                        parse_constant=_reject_nonstandard_number)
+
+            def record_issues():
+                for record_index, record in enumerate(records):
+                    if not isinstance(record, dict):
+                        yield _issue("$record", f"Record at index {record_index} must be a dictionary; found {_json_type_name(record)}.",
+                                     f"record_index:{record_index}")
+                    else:
+                        yield from _validate_record(record, record_index, schemas, parsed_database_schema, source_policy)
+
+            # Group as the iterator advances instead of keeping every per-record
+            # issue in a list before consolidation. No partial report is published.
+            return _finalize_report(output_path, record_issues())
+    except InvalidRoot as exc:
+        return _finalize_report(output_path, [_issue("$root", str(exc), None)])
     except (OSError, UnicodeError, csv.Error, json.JSONDecodeError, ValueError) as exc:
         issues.append(_issue("$file", f"Unable to validate input: {exc}", None))
         return _finalize_report(output_path, issues)
-
-    if isinstance(data, dict):
-        records = [data]
-    elif isinstance(data, list):
-        records = data
-    else:
-        issues.append(
-            _issue(
-                "$root",
-                "Top-level JSON value must be a record dictionary or a list of record dictionaries.",
-                None,
-            )
-        )
-        return _finalize_report(output_path, issues)
-
-    for record_index, record in enumerate(records):
-        if not isinstance(record, dict):
-            issues.append(
-                _issue(
-                    "$record",
-                    f"Record at index {record_index} must be a dictionary; found {_json_type_name(record)}.",
-                    f"record_index:{record_index}",
-                )
-            )
-            continue
-        issues.extend(
-            _validate_record(record, record_index, schemas, parsed_database_schema, source_policy)
-        )
-
-    return _finalize_report(output_path, issues)
-
 
 def _main() -> int:
     parser = argparse.ArgumentParser(

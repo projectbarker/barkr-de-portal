@@ -168,8 +168,9 @@ def describe_finding(field, native_key, original_message, record, guide=None, sc
 
 
 class FailureSummary:
-    def __init__(self):
+    def __init__(self, *, ordered_records=False):
         self.groups = OrderedDict()
+        self.ordered_records = ordered_records
 
     def add(self, row):
         field = re.sub(r"\[\d+\]", "[]", row.get("column_name", ""))
@@ -178,13 +179,20 @@ class FailureSummary:
             self.groups[signature] = {"asset_type": signature[0], "column_name": field, "failure_type": signature[2],
                 "severity": row.get("severity", "ERROR"), "status": row.get("status", "FAIL"),
                 "expected_value": signature[3], "finding_count": 0, "_records": set(),
+                "_last_record": None, "_record_count": 0,
                 "example_record_ids": [], "example_actual_values": [], "example_failure": row.get("message", ""),
                 "suggested_action": row.get("suggested_action", "Review the SOT rule."), "rule_source": row.get("rule_source", "")}
         group = self.groups[signature]
         group["finding_count"] += 1
         index = row.get("record_index")
         if index is not None or row.get("record_id") is not None:
-            group["_records"].add(index if index is not None else row["record_id"])
+            identifier = index if index is not None else row["record_id"]
+            if self.ordered_records:
+                if identifier != group["_last_record"]:
+                    group["_record_count"] += 1
+                    group["_last_record"] = identifier
+            else:
+                group["_records"].add(identifier)
         identifier = row.get("record_id")
         if identifier and len(group["example_record_ids"]) < 5 and identifier not in group["example_record_ids"]:
             group["example_record_ids"].append(identifier)
@@ -196,8 +204,8 @@ class FailureSummary:
     def rows(self):
         rows = []
         for group in self.groups.values():
-            row = {key: value for key, value in group.items() if key != "_records"}
-            row["affected_records"] = len(group["_records"])
+            row = {key: value for key, value in group.items() if not key.startswith("_")}
+            row["affected_records"] = group["_record_count"] if self.ordered_records else len(group["_records"])
             rows.append(row)
         return sorted(rows, key=lambda row: (-row["affected_records"], -row["finding_count"], row["column_name"]))
 
@@ -233,10 +241,12 @@ def write_reports(output, report):
     report["failure_summary"] = groups
     write_csv(output / "sot_findings.csv", (csv_row(row) for row in report["issues"]), DETAIL_FIELDS)
     write_csv(output / "sot_failure_summary.csv", (summary_csv_row(row) for row in groups), SUMMARY_FIELDS)
-    warning_summary = FailureSummary()
-    for row in report.get("warnings", []):
-        warning_summary.add(row)
-    warning_groups = warning_summary.rows()
+    warning_groups = report.get("warning_summary")
+    if warning_groups is None:
+        warning_summary = FailureSummary()
+        for row in report.get("warnings", []):
+            warning_summary.add(row)
+        warning_groups = warning_summary.rows()
     if warning_groups or (output / "sot_warnings.csv").exists():
         write_csv(output / "sot_warnings.csv", (csv_row(row) for row in report.get("warnings", [])), DETAIL_FIELDS)
         write_csv(output / "sot_warning_summary.csv", (summary_csv_row(row) for row in warning_groups), SUMMARY_FIELDS)

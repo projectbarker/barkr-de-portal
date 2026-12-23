@@ -163,27 +163,51 @@ def push_to_database(root, output, batch):
         raise
 
 
-def apply_accepted_findings(args, report, output):
-    """Exclude reviewed columns from SOT blocking in this file's rerun lineage.
-
-    Both value and column-structure findings are accepted for a reviewed column.
-    Other columns and unreadable/empty input stay blocking. Raw evidence is kept.
-    """
+def accepted_sot_columns(args):
+    """Read saved column decisions before validation, one report group at a time."""
     snapshot = getattr(args, "accepted_findings_file", None)
     if not snapshot:
-        return
-    entries = json.loads(Path(snapshot).read_text(encoding="utf-8"))
-    if not isinstance(entries, list):
-        raise ValueError("Invalid accepted-findings snapshot.")
+        return None
+    from sot_checker.loader.json_stream import iter_json_records
     accepted_columns = set()
-    for entry in entries:
-        if (not isinstance(entry, dict) or not isinstance(entry.get("problematic_key"), str)
-                or not isinstance(entry.get("issue"), str) or not isinstance(entry.get("affected_ids"), list)
-                or any(not isinstance(identifier, str) for identifier in entry["affected_ids"])):
-            raise ValueError("Invalid accepted finding.")
-        field = entry["problematic_key"]
-        if field.strip() and not field.startswith("$"):
-            accepted_columns.add(field)
+    try:
+        with Path(snapshot).open(encoding="utf-8-sig") as handle:
+            first = handle.read(1)
+            while first and first.isspace():
+                first = handle.read(1)
+            if first != "[":
+                raise ValueError("Expected a list.")
+            handle.seek(0)
+            for entry in iter_json_records(handle):
+                if (not isinstance(entry, dict) or not isinstance(entry.get("problematic_key"), str)
+                        or not isinstance(entry.get("issue"), str) or not isinstance(entry.get("affected_ids"), list)
+                        or any(not isinstance(identifier, str) for identifier in entry["affected_ids"])):
+                    raise ValueError("Invalid accepted finding.")
+                field = entry["problematic_key"]
+                if field.strip() and not field.startswith("$"):
+                    accepted_columns.add(field)
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError(f"Invalid accepted-findings snapshot: {exc}") from exc
+    return accepted_columns
+
+
+def apply_accepted_findings(args, report, output):
+    """Publish decisions already applied during streaming validation.
+
+    The fallback supports callers supplying a legacy, in-memory report.
+    """
+    if not getattr(args, "accepted_findings_file", None):
+        return
+    if "applied_ignores" in report:
+        applied = report.pop("applied_ignores")
+        from sot_checker.reporting import DETAIL_FIELDS, csv_row
+        from sot_checker.streaming import write_json
+        if report["ignored_count"]:
+            write_csv(output / "sot_ignored.csv", (csv_row(row) for row in report["ignored_issues"]), DETAIL_FIELDS)
+            emit("log", message=f"QA accepted {len(report['ignored_columns'])} SOT columns for this rerun; {report['ignored_count']} findings marked IGNORED; {len(report['issues'])} findings remain active.")
+        write_json(output / "applied_ignores.json", applied)
+        return
+    accepted_columns = accepted_sot_columns(args)
     ignored, active = [], []
     applied = set()
     for row in report["issues"]:
@@ -212,10 +236,10 @@ def apply_accepted_findings(args, report, output):
 
 def sot_fingerprint(args, input_path):
     """Everything the SOT verdict depends on, including this run's accepted findings."""
-    from sot_checker.checker import fingerprint
+    from sot_checker.checker import _hash, fingerprint
     result = fingerprint(input_path, database_schema=getattr(args, "sot_schema", None))
     accepted = getattr(args, "accepted_findings_file", None)
-    result["accepted_findings_sha256"] = hashlib.sha256(Path(accepted).read_bytes()).hexdigest() if accepted else None
+    result["accepted_findings_sha256"] = _hash(Path(accepted)) if accepted else None
     return result
 
 
@@ -223,9 +247,8 @@ def save_sot_result(args, output, report, fingerprint):
     """Keep a passed SOT verdict so a stopped run can resume without repeating the check."""
     result = {"format": 1, "run_id": args.run_id, "mode": args.mode, "status": report["status"],
               "fingerprint": fingerprint, "report": {k: v for k, v in report.items() if k not in SOT_DETAIL_KEYS}}
-    temporary = output / (SOT_RESULT + ".tmp")
-    temporary.write_text(json.dumps(result, default=str), encoding="utf-8")
-    os.replace(temporary, output / SOT_RESULT)
+    from sot_checker.streaming import write_json
+    write_json(output / SOT_RESULT, result)
 
 
 def resume_sot_result(args, output, input_path):
@@ -259,7 +282,8 @@ def sot_gate(args, root, output, input_path, started):
     except OSError:
         fingerprint = None  # The check reports the unreadable input; this run just cannot be resumed.
     report = check_sot_json(input_path, output / "sot_report.json", project=root,
-                            database_schema=getattr(args, "sot_schema", None))
+                            database_schema=getattr(args, "sot_schema", None),
+                            accepted_columns=accepted_sot_columns(args))
     apply_accepted_findings(args, report, output)
     rows = report["issues"]
     from sot_checker.reporting import write_reports
@@ -282,10 +306,12 @@ def sot_gate(args, root, output, input_path, started):
         evidence = {"summary": summary, "issues": rows + report.get("ignored_issues", []), "validators": [], "sot_report": {k: v for k, v in report.items() if k not in {"issues", "ignored_issues", "original_issues", "review_records"}},
                     "review_records": report["review_records"]}
     else:
-        evidence = {"rows": [{**row, "json_id": row["record_id"], "field": row["column_name"],
-                              "table": row["table_name"]} for row in rows + report.get("ignored_issues", [])], "queries": [],
+        from sot_checker.streaming import MappedRows
+        evidence = {"rows": MappedRows(rows + report.get("ignored_issues", []),
+                    lambda row: {**row, "json_id": row["record_id"], "field": row["column_name"], "table": row["table_name"]}), "queries": [],
                     "sot_report": {k: v for k, v in report.items() if k not in {"issues", "ignored_issues", "original_issues", "review_records"}}}
-    (output / "evidence.json").write_text(json.dumps(evidence, indent=2, default=str), encoding="utf-8")
+    from sot_checker.streaming import write_json
+    write_json(output / "evidence.json", evidence)
     summary_row = {"run_id": args.run_id, "json_filename": input_path.name, "mode": args.mode, "asset_type": args.asset,
                    "start_time": started, "end_time": datetime.now(timezone.utc).isoformat(), "status": "FAILED", **counts}
     finalize_reports(output, summary_row)
@@ -445,7 +471,8 @@ def run(args):
         evidence["sot_report"] = {k: v for k, v in sot_report.items() if k not in {"issues", "ignored_issues", "original_issues", "review_records"}}
     if database_name is not None:
         evidence["database_name"] = database_name
-    (output / "evidence.json").write_text(json.dumps(evidence, indent=2, default=str), encoding="utf-8")
+    from sot_checker.streaming import write_json
+    write_json(output / "evidence.json", evidence)
     summary_row = {"run_id": args.run_id, "json_filename": input_path.name if input_path else "Database discovery", "mode": args.mode, "asset_type": args.asset, "start_time": started, "end_time": datetime.now(timezone.utc).isoformat(), "status": result, **counts}
     if args.mode == "check":
         summary_row["push_status"] = "PASSED"
