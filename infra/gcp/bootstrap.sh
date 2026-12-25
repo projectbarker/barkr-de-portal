@@ -249,29 +249,31 @@ section "Bucket gs://$SOURCE_BUCKET: read access for Existing files, add-only ac
 # The Run page lists <Asset>/Final_Dataset/*.json and <Asset>/Pending/*.json and copies the chosen file into a run.
 # "Send to Pending" adds a file whose SOT validation passed, still to be loaded, to <Asset>/Pending/; "Send to
 # Final_Dataset" adds one whose every record a run loaded to <Asset>/Final_Dataset/. objectCreator can only create
-# objects (never read, replace or delete one), and the condition limits it to those sixteen folders; the portal also
+# objects (never read, replace or delete one), and the conditions limit it to those sixteen folders; the portal also
 # asks Cloud Storage never to replace a file (ifGenerationMatch=0). Conditions need uniform bucket-level access, which
-# this bucket has. Keep the folders in step with SourceBucket.ASSET_FOLDERS.
+# this bucket has. A condition may hold at most 12 logical operators, so there is one per subfolder (eight prefixes,
+# seven ||). Keep the folders in step with SourceBucket.ASSET_FOLDERS.
 # Needs Storage Admin on the bucket; without it, carry on.
-ADD_PREFIXES=""
-for folder in Artwork Watch Jewelry Card Car Jet Memorabilia GPU; do
-  for subfolder in Pending Final_Dataset; do
-    ADD_PREFIXES+="${ADD_PREFIXES:+ || }resource.name.startsWith('projects/_/buckets/${SOURCE_BUCKET}/objects/${folder}/${subfolder}/')"
-  done
-done
-ADD_CONDITION="expression=${ADD_PREFIXES},title=de-portal-add-only,description=DE portal VM: add files to the Pending and Final_Dataset folders only"
 if ! run gcloud storage buckets add-iam-policy-binding "gs://$SOURCE_BUCKET" \
     --member="serviceAccount:$VM_SA" --role=roles/storage.objectViewer >/dev/null; then
   echo "    !! Could not grant read access to gs://$SOURCE_BUCKET (needs Storage Admin on it)." >&2
   FOLLOW_UPS+=("Someone with Storage Admin on gs://$SOURCE_BUCKET runs:
    gcloud storage buckets add-iam-policy-binding gs://$SOURCE_BUCKET --member=serviceAccount:$VM_SA --role=roles/storage.objectViewer")
 fi
-if ! run gcloud storage buckets add-iam-policy-binding "gs://$SOURCE_BUCKET" \
-    --member="serviceAccount:$VM_SA" --role=roles/storage.objectCreator --condition="$ADD_CONDITION" >/dev/null; then
-  echo "    !! Could not grant add-only access to the Pending and Final_Dataset folders of gs://$SOURCE_BUCKET (needs Storage Admin on it)." >&2
-  FOLLOW_UPS+=("Someone with Storage Admin on gs://$SOURCE_BUCKET runs:
+for subfolder in Pending Final_Dataset; do
+  ADD_PREFIXES=""
+  for folder in Artwork Watch Jewelry Card Car Jet Memorabilia GPU; do
+    ADD_PREFIXES+="${ADD_PREFIXES:+ || }resource.name.startsWith('projects/_/buckets/${SOURCE_BUCKET}/objects/${folder}/${subfolder}/')"
+  done
+  ADD_TITLE="de-portal-add-only-$(echo "$subfolder" | tr '[:upper:]_' '[:lower:]-')"
+  ADD_CONDITION="expression=${ADD_PREFIXES},title=${ADD_TITLE},description=DE portal VM: add files to the ${subfolder} folders only"
+  if ! run gcloud storage buckets add-iam-policy-binding "gs://$SOURCE_BUCKET" \
+      --member="serviceAccount:$VM_SA" --role=roles/storage.objectCreator --condition="$ADD_CONDITION" >/dev/null; then
+    echo "    !! Could not grant add-only access to the $subfolder folders of gs://$SOURCE_BUCKET (needs Storage Admin on it)." >&2
+    FOLLOW_UPS+=("Someone with Storage Admin on gs://$SOURCE_BUCKET runs:
    gcloud storage buckets add-iam-policy-binding gs://$SOURCE_BUCKET --member=serviceAccount:$VM_SA --role=roles/storage.objectCreator --condition=\"$ADD_CONDITION\"")
-fi
+  fi
+done
 
 section "Cloud SQL $DATA_PROJECT:$REGION:$SQL_INSTANCE: client access for the VM, this instance only"
 SQL_CONDITION="expression=resource.type == 'sqladmin.googleapis.com/Instance' && resource.name == 'projects/${DATA_PROJECT}/instances/${SQL_INSTANCE}',title=de-portal-sql-${SQL_INSTANCE},description=DE portal VM: only the ${SQL_INSTANCE} instance"
