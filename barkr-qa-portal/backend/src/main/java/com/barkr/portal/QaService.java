@@ -55,6 +55,8 @@ public class QaService {
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
     private Process process;
     private String activeId;
+    /** Set by close(): the worker then leaves the interrupted run for the next start to record. Guarded by this. */
+    private boolean closing;
     /** Hosted mode: the deployment owns the database connection and mapping files, so the portal shows them read-only. */
     private volatile boolean managedConfig;
     /** Existing files on the Run page. Absent only in unit tests that build the service by hand. */
@@ -779,7 +781,7 @@ public class QaService {
             List<String> args;
             synchronized (this) {
                 ObjectNode run = requireRun(id);
-                if (TERMINAL.contains(run.path("status").asText())) return;
+                if (closing || TERMINAL.contains(run.path("status").asText())) return;
                 run.put("status", "RUNNING");
                 args = new ArrayList<>(List.of(python, "-u", bridge.toString(), "--project", project.toString(), "--output", runtime.resolve(id).resolve("artifacts").toString(), "--run-id", id, "--mode", run.path("mode").asText(), "--asset", run.path("asset").asText()));
                 if (input != null) args.addAll(List.of("--file", input.toString()));
@@ -806,6 +808,7 @@ public class QaService {
             }
             int exit = running.waitFor();
             synchronized (this) {
+                if (closing) return;
                 ObjectNode run = requireRun(id);
                 if (!TERMINAL.contains(run.path("status").asText()) && !recoverCompletedLoad(run, runtime.resolve(id))) fail(run, "The QA process ended without a result (exit " + exit + "). Check the execution log.");
                 else if (exit != 0 && !run.path("status").asText().equals("CANCELLED")) fail(run, run.path("error").asText("The QA process failed."));
@@ -813,7 +816,7 @@ public class QaService {
                 persistQuietly(run);
             }
         } catch (Exception ex) {
-            synchronized (this) { ObjectNode run = requireRun(id); if (!run.path("status").asText().equals("CANCELLED")) { fail(run, "Unable to execute QA: " + ex.getMessage()); persistQuietly(run); } }
+            synchronized (this) { if (closing) return; ObjectNode run = requireRun(id); if (!run.path("status").asText().equals("CANCELLED")) { fail(run, "Unable to execute QA: " + ex.getMessage()); persistQuietly(run); } }
         } finally {
             if (deadline != null) deadline.cancel(false);
             synchronized (this) { if (id.equals(activeId)) { activeId = null; process = null; } }
@@ -1418,5 +1421,15 @@ public class QaService {
         } catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
     }
 
-    @PreDestroy public synchronized void close() { stopProcess(); executor.shutdownNow(); timer.shutdownNow(); }
+    /** Stops the bridge and waits for the run's worker, so nothing writes to runtime/ after the service is gone.
+     *  The worker records nothing about a run the shutdown interrupted: the next start marks it as stopped by the
+     *  portal, or recovers a load that completed, exactly as after a crash. The lock is released before waiting,
+     *  because the worker needs it to finish. */
+    @PreDestroy public void close() {
+        synchronized (this) { closing = true; stopProcess(); }
+        executor.shutdownNow(); timer.shutdownNow();
+        try {
+            if (!executor.awaitTermination(15, TimeUnit.SECONDS)) LOG.warn("The run worker did not stop within 15 seconds of shutdown.");
+        } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+    }
 }

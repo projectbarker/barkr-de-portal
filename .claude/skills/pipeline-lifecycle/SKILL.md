@@ -55,6 +55,9 @@ the loader calls. Keep it that way.
 marks any non-terminal run `FAILED` ("The portal stopped before this execution
 completed"), unless `recoverCompletedLoad()` can prove a load finished from its
 `evidence.json` and `run_summary.csv`. Loading is never repeated automatically.
+On shutdown, `close()` stops the bridge and waits for the run's worker, which records
+nothing about the interrupted run: that recovery alone decides how it ended, and nothing
+writes to `runtime/` after the service is gone (`ShutdownTest`).
 A user may **resume** a stopped run (`POST /api/runs/{id}/resume`, `QaService.resume()`):
 the same run continues with `--resume-from push|qa`, reusing only a passed SOT
 validation. `sot_gate()` saves that pass to `artifacts/sot_gate.json` with a fingerprint
