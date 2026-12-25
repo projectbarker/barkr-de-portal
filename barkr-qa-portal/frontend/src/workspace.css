@@ -850,3 +850,6 @@ input[type=search]:focus, input[type=search]:focus-visible { outline: none; box-
   .database-actions .button { flex: 1; }
   .settings-error, .settings-notice { margin-left: 18px; margin-right: 18px; }
 }
+/* Existing files: why the bucket could not be listed, under the picker. */
+.existing-source .existing-source-error { display:flex; align-items:flex-start; gap:8px; color:#b65245; font-size:.8125rem; line-height:1.5; overflow-wrap:anywhere; }
+.existing-source .existing-source-error ui-icon { width:15px; height:15px; flex-shrink:0; margin-top:2px; }
