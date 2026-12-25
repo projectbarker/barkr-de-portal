@@ -1,8 +1,14 @@
 <main class="login-page">
+  <section class="login-intro" aria-label="Barkr data engineering portal">
+    <img class="login-intro-mark" src="barkr-mark.svg" alt="" aria-hidden="true"/>
+    <div class="login-intro-text">
+      <p class="login-eyebrow">Data engineering portal</p>
+      <p class="login-name">Barkr</p>
+    </div>
+  </section>
   <section class="login-card" aria-labelledby="login-title">
-    <div class="login-brand"><img src="barkr-mark.svg" alt=""/><span>BARKR</span></div>
     <h1 id="login-title">{{p.setupRequired() ? 'Create administrator' : 'Sign in'}}</h1>
-    <div class="login-divider"></div>
+    <p class="login-subtitle">{{p.setupRequired() ? 'Set up the first administrator for this portal.' : 'Use your Barkr DE portal account.'}}</p>
     @if (p.authError()) {<div class="inline-error" role="alert">{{p.authError()}} <button type="button" class="text-link" (click)="p.loadSession()">Retry</button></div>}
     <form (ngSubmit)="submit()">
       <fieldset [disabled]="busy() || !!p.authError()">

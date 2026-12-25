@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from time import monotonic
 
 PROTOCOL = sys.stdout
 # A stopped run may resume at these stages; each skips only a completed SOT validation.
@@ -64,7 +65,11 @@ def write_csv(path, rows, fields):
 def finalize_reports(output, summary):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from pipeline_reports import consolidate_reports
-    return consolidate_reports(output, summary)
+    result = consolidate_reports(output, summary)
+    from sot_checker.streaming import cleanup_completed_spills
+    for message in cleanup_completed_spills(output, required_reports=("run_summary.csv", "detailed_report.csv")):
+        emit("log", message=message)
+    return result
 
 
 def selected_listing_rows(args):
@@ -78,6 +83,24 @@ def selected_listing_rows(args):
             or len(set(rows)) != len(rows)):
         raise ValueError("Selected listing row numbers must be unique positive integers.")
     return set(rows)
+
+
+def file_asset_counts(records, asset):
+    """Records per asset type in the whole file, before any selection. A record without asset_type counts as the chosen
+    asset, as in filter_source; a value that is not a supported asset type counts as "unknown"."""
+    from src.schema_manifest import SUPPORTED_ASSET_TYPES, normalize_asset_type
+    counts = Counter()
+    for record in records:
+        value = normalize_asset_type(record.get("asset_type", None if asset == "all" else asset)) if isinstance(record, dict) else None
+        counts[value if value in SUPPORTED_ASSET_TYPES else "unknown"] += 1
+    return dict(counts)
+
+
+def streamed_records(path):
+    """The file's records as SOT validation read them, one at a time, so a large file is never held in memory for this."""
+    from sot_checker.loader.json_stream import iter_json_records
+    with Path(path).open(encoding="utf-8-sig") as handle:
+        yield from iter_json_records(handle)
 
 
 def filter_source(data_source, asset, limit, selected_rows=None):
@@ -126,6 +149,90 @@ def loader_environment(config):
                 os.environ[key] = value
 
 
+def check_database_connection(root):
+    """Open the configured database read-only and run SELECT 1; return the connected database name."""
+    from src.database import connect, load_config
+    config = load_config(root)
+    conn = connect(config)
+    try:
+        conn.set_session(readonly=True, autocommit=True)
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT 1")
+            cursor.fetchone()
+        return getattr(getattr(conn, "info", None), "dbname", None) or config.dbname
+    finally:
+        conn.close()
+
+
+# Every mode that uses the database checks it first; SOT & JSON QA ("input") runs locally and never connects.
+# (mode, resume point): (when the check runs, the stages to mark if the database cannot be reached)
+DATABASE_CHECKS = {
+    ("check", None): ("before SOT validation", (
+        ("sot", "SKIPPED", "Not started: the database could not be reached"),
+        ("push", "FAILED", "The database could not be reached. It is checked before SOT validation, so nothing was validated or loaded."),
+        ("qa", "SKIPPED", "Database loading did not run"))),
+    # A resumed run keeps its saved SOT stage, so Resume is still offered once the database is back.
+    ("check", "push"): ("before resuming at loading", (
+        ("push", "FAILED", "The database could not be reached, so loading did not resume. The saved SOT result is kept."),
+        ("qa", "SKIPPED", "Database loading did not run"))),
+    ("check", "qa"): ("before resuming at database QA", (
+        ("qa", "FAILED", "The database could not be reached, so database QA did not resume. The saved SOT result is kept."),)),
+    ("database", None): ("before discovering records", (
+        ("connection", "FAILED", "The database could not be reached, so no records were discovered or checked."),
+        ("qa", "SKIPPED", "Database connection failed"))),
+    ("load", None): ("before reading the file", (
+        ("validation", "SKIPPED", "The file was not read: the database could not be reached"),
+        ("push", "FAILED", "The database could not be reached. It is checked before the file is read, so nothing was loaded."))),
+}
+
+
+def require_database(root, mode, resume_from=None):
+    """Find out in seconds that the database is down, before SOT validation or a long file read."""
+    when, unreachable = DATABASE_CHECKS[(mode, resume_from)]
+    emit("log", message=f"Checking the database connection {when}.")
+    try:
+        name = check_database_connection(root)
+    except Exception:
+        for stage_id, status, message in unreachable:
+            stage(stage_id, status, message)
+        raise
+    emit("database", name=name)
+    emit("log", message=f"Database {name} is reachable.")
+
+
+# The Run page shows these; they never contain the host, port, user, password or the driver's own text.
+DATABASE_STATUS_MESSAGES = {
+    "refused": "The database or its Cloud SQL proxy is not accepting connections.",
+    "timeout": "The database did not answer in time.",
+    "authentication": "The database refused the configured user or password.",
+    "missing_database": "The configured database does not exist on the database server.",
+    "unavailable": "The database could not be reached.",
+}
+
+
+def database_failure_reason(exc):
+    text = str(exc).lower()
+    if "connection refused" in text:
+        return "refused"
+    if "timeout expired" in text or "timed out" in text:
+        return "timeout"
+    if "database" in text and "does not exist" in text:
+        return "missing_database"
+    if "authentication failed" in text or "no password supplied" in text or "pg_hba.conf" in text or ("role" in text and "does not exist" in text):
+        return "authentication"
+    return "unavailable"
+
+
+def database_status(root):
+    """The Run page's status: the same read-only SELECT 1 a run makes first, reduced to safe fields."""
+    try:
+        name = check_database_connection(root)
+    except Exception as exc:
+        reason = database_failure_reason(exc)
+        return {"reachable": False, "reason": reason, "message": DATABASE_STATUS_MESSAGES[reason]}
+    return {"reachable": True, "database": str(name)}
+
+
 def push_to_database(root, output, batch):
     """Dispatch the exact selected source records, without QA normalization changes."""
     stage("push", "RUNNING", "Pushing selected JSON records to the configured database")
@@ -146,15 +253,26 @@ def push_to_database(root, output, batch):
         # Retain the loader input separately; the operator's original upload is immutable.
         loader_inputs = output.parent / "push_input"
         loader_inputs.mkdir(exist_ok=True)
+        processed, last_progress = 0, monotonic()
+        emit("progress", stage="push", processed=0, total=len(batch.records))
+
+        def record_result(row):
+            nonlocal processed, last_progress
+            processed += 1
+            if monotonic() - last_progress >= 2:
+                emit("progress", stage="push", processed=processed, total=len(batch.records))
+                last_progress = monotonic()
+
         with loader_environment(config):
             for asset, records in groups.items():
                 path = loader_inputs / f"{asset}.json"
                 path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
                 emit("log", message=f"general_loader_script: loading {len(records)} {asset} records")
-                exit_code = run_loader(asset, path)
+                exit_code = run_loader(asset, path, result_callback=record_result)
                 if exit_code != 0:
                     raise RuntimeError(f"The {asset} database loader failed (exit {exit_code}). "
                                        "Some records may already be committed; inspect the loader logs before retrying.")
+        emit("progress", stage="push", processed=processed, total=len(batch.records))
         stage("push", "PASSED", f"{len(batch.records)} records processed; duplicate IDs retained by the loader; starting database QA")
         return config
     except Exception:
@@ -214,7 +332,7 @@ def apply_accepted_findings(args, report, output):
         signature = (row.get("native_key"), row.get("native_issue"))
         if (signature[0] in accepted_columns and isinstance(signature[1], str)
                 and row.get("rule_id") in {"SOT-VALUE", "SOT-STRUCTURE"}):
-            ignored.append({**row, "status": "IGNORED", "severity": "WARNING"})
+            ignored.append({**row, "status": "IGNORED", "severity": "INFO"})
             applied.add(signature)
         else:
             active.append(row)
@@ -224,7 +342,7 @@ def apply_accepted_findings(args, report, output):
     report["ignored_groups"] = len(applied)
     report["ignored_columns"] = sorted({field for field, _ in applied})
     if ignored:
-        report["status"] = "FAIL" if active else "WARNING"
+        report["status"] = "FAIL" if active else "WARNING" if report.get("warnings") else "PASS"
         report.pop("failure_summary", None)
         from sot_checker.reporting import DETAIL_FIELDS, csv_row
         write_csv(output / "sot_ignored.csv", (csv_row(row) for row in ignored), DETAIL_FIELDS)
@@ -234,13 +352,60 @@ def apply_accepted_findings(args, report, output):
     os.replace(temporary, output / "applied_ignores.json")
 
 
+def finish_sot_verdict(report):
+    """Reviewed findings are informational; unrelated warnings remain warnings."""
+    from sot_checker.streaming import MappedRows
+    if report.get("ignored_count") and not report["issues"]:
+        # These source names are already approved by policy. Retain the notice
+        # without keeping a fully reviewed rerun in Warning.
+        def advisory(row):
+            if (row.get("rule_id") == "SOT-SOURCE-LEGACY"
+                    or row.get("failure_type") == "Accepted historical source name"):
+                return {**row, "status": "INFO", "severity": "INFO"}
+            return row
+        report["warnings"] = MappedRows(report.get("warnings", []), advisory)
+        if "warning_summary" in report:
+            report["warning_summary"] = [advisory(row) for row in report["warning_summary"]]
+    report["warning_count"] = sum(row.get("status", "WARNING") == "WARNING" for row in report.get("warnings", []))
+    report["status"] = "FAIL" if report["issues"] else "WARNING" if report["warning_count"] else "PASS"
+
+
 def sot_fingerprint(args, input_path):
     """Everything the SOT verdict depends on, including this run's accepted findings."""
     from sot_checker.checker import _hash, fingerprint
     result = fingerprint(input_path, database_schema=getattr(args, "sot_schema", None))
     accepted = getattr(args, "accepted_findings_file", None)
     result["accepted_findings_sha256"] = _hash(Path(accepted)) if accepted else None
+    result["bridge_sha256"] = _hash(Path(__file__))
     return result
+
+
+def publish_sot_reuse(args, output, input_path, fingerprint, report, *, copied=None):
+    from sot_checker.reuse import publish
+    try:
+        if publish(args, output, input_path, fingerprint, report, copied=copied):
+            emit("sot_cache", ready=True)
+    except (OSError, ValueError, TypeError):
+        emit("log", message="SOT reuse metadata could not be saved; this validation result is unchanged.")
+
+
+def finish_reused_sot_failure(args, output, input_path, started, fingerprint, reused):
+    counts = {"passed": 0, **reused["counts"]}
+    stage("sot", "FAILED", f"Reused matching SOT validation; {counts['failed']} SOT findings; automated QA blocked")
+    stage("push" if args.mode == "check" else "connection", "SKIPPED", "SOT validation failed")
+    stage("qa", "SKIPPED", "SOT validation failed")
+    stage("reports", "RUNNING", "Preparing this run's reports from verified SOT evidence")
+    summary = {"run_id": args.run_id, "json_filename": input_path.name, "mode": args.mode, "asset_type": args.asset,
+               "start_time": started, "end_time": datetime.now(timezone.utc).isoformat(), "status": "FAILED", **counts}
+    finalize_reports(output, summary)
+    report = {"status": "FAIL", "records": counts["records"], "checks": counts["checks"],
+              "failure_count": counts["failed"], "warning_count": counts["warnings"], "ignored_count": counts["ignored"],
+              "validated_run_id": reused["validated_run_id"]}
+    publish_sot_reuse(args, output, input_path, fingerprint, report, copied=reused["files"])
+    stage("reports", "PASSED", "SOT reports ready to preview and download")
+    emit("counts", records=counts["records"])
+    emit("result", status="FAILED", counts=counts)
+    return False
 
 
 def save_sot_result(args, output, report, fingerprint):
@@ -281,26 +446,44 @@ def sot_gate(args, root, output, input_path, started):
         fingerprint = sot_fingerprint(args, input_path)
     except OSError:
         fingerprint = None  # The check reports the unreadable input; this run just cannot be resumed.
-    report = check_sot_json(input_path, output / "sot_report.json", project=root,
+    from sot_checker.reuse import restore
+    reused = restore(args, output, input_path, fingerprint, notice=lambda message: emit("log", message=message))
+    if reused:
+        emit("log", message=f"Reused SOT evidence from {reused['source_run_id']}; file, rules, checker and Ignore decisions match. Loading and QA are not reused.")
+        if reused["status"] == "FAIL":
+            return finish_reused_sot_failure(args, output, input_path, started, fingerprint, reused)
+        report = reused["report"]
+        report["issues"] = []
+        report["validated_run_id"] = reused["validated_run_id"]
+    else:
+        report = check_sot_json(input_path, output / "sot_report.json", project=root,
                             database_schema=getattr(args, "sot_schema", None),
-                            accepted_columns=accepted_sot_columns(args))
-    apply_accepted_findings(args, report, output)
+                            accepted_columns=accepted_sot_columns(args),
+                            progress=lambda processed, total: emit("progress", stage="sot", processed=processed,
+                                                                   **({"total": total} if total is not None else {})))
+        apply_accepted_findings(args, report, output)
+        finish_sot_verdict(report)
     rows = report["issues"]
     from sot_checker.reporting import write_reports
-    write_reports(output, report)
+    if not reused:
+        write_reports(output, report)
     if report["status"] in {"PASS", "WARNING"}:
         if fingerprint is not None:
             save_sot_result(args, output, report, fingerprint)
-        warning_count = len(report.get("warnings", [])) + report.get("ignored_groups", 0)
+        copied = {name: digest for name, digest in reused["files"].items() if name != SOT_RESULT} if reused else None
+        publish_sot_reuse(args, output, input_path, fingerprint, report, copied=copied)
+        warning_count = report["warning_count"]
         next_stage = "database loading" if args.mode == "check" else "automated JSON QA"
         accepted = f"QA accepted {len(report.get('ignored_columns', []))} ignored columns; " if report.get("ignored_count") else ""
-        stage("sot", "WARNING" if warning_count else "PASSED", f"{report['records']} records; {accepted}no active SOT failures; {report.get('ignored_count', 0)} accepted findings; {warning_count} warnings; starting {next_stage}")
+        warning_message = f"{warning_count} warnings; " if warning_count else ""
+        prefix = "Reused matching SOT validation; " if reused else ""
+        stage("sot", "WARNING" if warning_count else "PASSED", f"{prefix}{report['records']} records; {accepted}no active SOT failures; {report.get('ignored_count', 0)} accepted findings; {warning_message}starting {next_stage}")
         return report
     stage("sot", "FAILED", f"{len(rows)} SOT findings; automated QA blocked")
     stage("push" if args.mode == "check" else "connection", "SKIPPED", "SOT validation failed")
     stage("qa", "SKIPPED", "SOT validation failed")
     stage("reports", "RUNNING", "Writing SOT failure evidence")
-    counts = {"records": report["records"], "checks": report["checks"], "passed": 0, "failed": len(rows), "warnings": len(report.get("warnings", [])) + report.get("ignored_groups", 0), "ignored": report.get("ignored_count", 0)}
+    counts = {"records": report["records"], "checks": report["checks"], "passed": 0, "failed": len(rows), "warnings": report["warning_count"], "ignored": report.get("ignored_count", 0)}
     summary = {"status": "FAIL", "checks_executed": report["checks"], "validator_errors": []}
     if args.mode == "input":
         evidence = {"summary": summary, "issues": rows + report.get("ignored_issues", []), "validators": [], "sot_report": {k: v for k, v in report.items() if k not in {"issues", "ignored_issues", "original_issues", "review_records"}},
@@ -315,22 +498,28 @@ def sot_gate(args, root, output, input_path, started):
     summary_row = {"run_id": args.run_id, "json_filename": input_path.name, "mode": args.mode, "asset_type": args.asset,
                    "start_time": started, "end_time": datetime.now(timezone.utc).isoformat(), "status": "FAILED", **counts}
     finalize_reports(output, summary_row)
+    publish_sot_reuse(args, output, input_path, fingerprint, report)
     stage("reports", "PASSED", "SOT report ready to preview and download")
     emit("counts", records=report["records"])
     emit("result", status="FAILED", counts=counts)
     return False
 
 
-def run(args):
-    root = Path(args.project).resolve()
-    output = Path(args.output).resolve()
-    output.mkdir(parents=True, exist_ok=True)
+def prepare_environment(root):
+    """Engine imports, working directory and read-only database defaults, for runs and the status check alike."""
     sys.path.insert(0, str(root))
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     os.chdir(root)
     os.environ["QA_SOURCE_MODE"] = "READ_ONLY"
     os.environ["PGCONNECT_TIMEOUT"] = "10"
     os.environ["PGOPTIONS"] = "-c default_transaction_read_only=on -c statement_timeout=120000"
+
+
+def run(args):
+    root = Path(args.project).resolve()
+    output = Path(args.output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    prepare_environment(root)
     started = datetime.now(timezone.utc).isoformat()
     input_path = Path(args.file).resolve() if args.file else None
     resume_from = getattr(args, "resume_from", None)
@@ -338,6 +527,9 @@ def run(args):
         raise ValueError("This run cannot be resumed at that stage. Rerun it from the start.")
     stage("validation", "RUNNING", "Inspecting the selected source")
     if args.mode == "load":
+        if input_path is None:
+            raise ValueError("Select or upload a JSON file.")
+        require_database(root, "load")
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from load_pipeline import run_load
         return run_load(args, emit=emit, stage=stage, write_csv=write_csv,
@@ -355,17 +547,25 @@ def run(args):
         if input_path is None:
             raise ValueError("Select or upload a JSON file.")
         stage("validation", "PASSED", "JSON source selected")
+        if args.mode == "check":
+            require_database(root, "check", resume_from)
         if resume_from:
             sot_report = resume_sot_result(args, output, input_path)
         else:
             sot_report = sot_gate(args, root, output, input_path, started)
             if not sot_report:
                 return
+        if args.mode == "check":
+            # The portal files a file that passed SOT under its asset type's Pending folder, so it needs the whole file's types.
+            emit("assets", counts=file_asset_counts(streamed_records(input_path), args.asset))
     if args.mode == "input":
         if input_path is None:
             raise ValueError("Select or upload a JSON file.")
         from src.file_source import load_json_file
-        source = filter_source(load_json_file(input_path), args.asset, args.limit, listing_rows)
+        data = load_json_file(input_path)
+        # The portal files a file that passed SOT under its asset type's Pending folder, so it needs the whole file's types.
+        emit("assets", counts=file_asset_counts((record for table in data.tables.values() for record in table.records), args.asset))
+        source = filter_source(data, args.asset, args.limit, listing_rows)
         records_total = sum(t.row_count for t in source.schema.values())
         emit("counts", records=records_total)
         stage("validation", "PASSED", f"{records_total} records selected")
@@ -422,6 +622,7 @@ def run(args):
                 config = push_to_database(root, output, batches[0])
             stage("qa", "RUNNING", "Connecting for read-only verification of the loaded records")
         else:
+            require_database(root, "database")
             stage("connection", "RUNNING", "Connecting to configured PostgreSQL database")
             config = load_config(root)
         conn = connect(config)
@@ -465,7 +666,7 @@ def run(args):
         evidence = {"rows": rows, "queries": verification.queries, "records_found": verification.records_found, "missing_records": verification.missing_records, "source_json_available": args.mode == "check", "rules_sha256": digest}
     if sot_report is not None:
         counts["ignored"] = sot_report.get("ignored_count", 0)
-        counts["warnings"] += len(sot_report.get("warnings", [])) + sot_report.get("ignored_groups", 0)
+        counts["warnings"] += sot_report.get("warning_count", len(sot_report.get("warnings", [])))
         if counts["warnings"] and result == "PASSED":
             result = "WARNING"
         evidence["sot_report"] = {k: v for k, v in sot_report.items() if k not in {"issues", "ignored_issues", "original_issues", "review_records"}}
@@ -486,9 +687,10 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--project", required=True)
-    parser.add_argument("--output", required=True)
-    parser.add_argument("--run-id", required=True)
-    parser.add_argument("--mode", choices=("load", "input", "check", "database"), required=True)
+    parser.add_argument("--check-database", action="store_true", help="Only report whether the configured database is reachable, as one JSON line")
+    parser.add_argument("--output")
+    parser.add_argument("--run-id")
+    parser.add_argument("--mode", choices=("load", "input", "check", "database"))
     parser.add_argument("--asset", choices=("all", "artwork", "watch", "jewelry", "card", "car", "jet", "memorabilia", "gpu"), default="all")
     parser.add_argument("--file")
     parser.add_argument("--limit", type=int)
@@ -497,8 +699,22 @@ def main():
     parser.add_argument("--listing-rows-file", help="Portal-owned list of one-based source row numbers to load")
     parser.add_argument("--accepted-findings-file", help="Portal-owned accepted finding and affected-ID snapshot for a rerun")
     parser.add_argument("--resume-from", choices=("push", "qa"), help="Portal-owned: continue a stopped run at this stage, reusing its saved SOT result")
+    parser.add_argument("--sot-reuse-candidates", help="Portal-owned, owner-scoped list of completed runs eligible for matching SOT reuse")
     parser.add_argument("--sot-schema", help="Schema SQL for the SOT gate; defaults to sot_checker/SOT_Guidelines/barkr-unified-db-dev.sql")
     args = parser.parse_args()
+    if args.check_database:
+        root = Path(args.project).resolve()
+        prepare_environment(root)
+        result_stream, sys.stdout = sys.stdout, sys.stderr  # Nothing else may reach the one result line.
+        try:
+            result = database_status(root)
+        finally:
+            sys.stdout = result_stream
+        print(json.dumps(result), flush=True)
+        return 0
+    missing = [flag for flag, value in (("--output", args.output), ("--run-id", args.run_id), ("--mode", args.mode)) if not value]
+    if missing:
+        parser.error("the following arguments are required: " + ", ".join(missing))
     sys.stdout = sys.stderr = LogStream()
     try:
         if args.limit is not None and args.limit <= 0:

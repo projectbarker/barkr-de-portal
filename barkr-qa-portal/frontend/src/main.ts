@@ -5,20 +5,38 @@ import { FormsModule } from '@angular/forms';
 import { UiSelect } from './ui-select';
 import { ActivatedRoute, Router, RouterLink, RouterLinkActive, RouterOutlet, provideRouter } from '@angular/router';
 
-interface Stage { id: string; label: string; status: string; message?: string; }
+interface Stage { id: string; label: string; status: string; message?: string; startedAt?: string; completedAt?: string; }
 interface PortalUser {username: string; role: 'ADMIN' | 'QA'; enabled: boolean;}
+interface UploadProgress {loaded: number; total?: number; complete: boolean;}
 interface Run {
-  id: string; filename: string; mode: string; asset: string; status: string; startedAt: string;
-  completedAt?: string; error?: string; limit?: number; balanced: boolean; fileBytes?: number; fileSha256?: string;
+  id: string; filename: string; mode: string; asset: string; status: string; startedAt: string; startedBy?: string;
+  completedAt?: string; error?: string; limit?: number; balanced: boolean; fileBytes?: number; fileSha256?: string; sourceUri?: string;
+  /** SOT & JSON QA: records per asset type in the whole file, and whether (or why not) it can go to a Pending folder. */
+  fileAssets?: Record<string, number>; pending?: SentFile; finalDataset?: SentFile;
+  sendOffer?: {available: boolean; target: 'Pending' | 'Final_Dataset'; asset?: string; folder?: string; fromPending?: boolean; reason?: string};
   stateSaveWarning?: string;
+  lastProgressAt?: string; lastEventAt?: string;
+  progress?: {stage: string; processed?: number; total?: number; unit?: string; updatedAt: string};
+  live?: {workerState: string; checkedAt: string; receivedAt?: number};
   parentRunId?: string; rootRunId?: string; attempt?: number; correctionRevision?: number;
+  outcome?: 'passed' | 'warning' | 'findings' | 'stopped' | 'cancelled' | 'running';
   resume?: {available: boolean; stage?: string; label?: string; reason?: string};
   resumes?: {at: string; stage: string; previousStatus: string; previousCompletedAt?: string; previousError?: string}[];
   stages: Stage[]; counts: {records: number; checks: number; passed: number; failed: number; warnings: number; ignored?: number; loaded?: number; skipped?: number; not_processed?: number};
   logs?: {at: string; message: string}[];
 }
-interface Report { id: string; name: string; runId: string; source: string; type: string; status: string; asset: string; bytes: number; createdAt: string; legacy: boolean; hasJson?: boolean; }
-interface Source { id: string; name: string; bytes: number; }
+/** reachable null: the status request itself failed, so nothing is known about the database. */
+interface DatabaseStatus {reachable: boolean | null; database?: string; reason?: string; message?: string; checkedAt?: string; receivedAt: number;}
+interface Report { id: string; name: string; runId: string; source: string; type: string; status: string; asset: string; bytes: number; createdAt: string; legacy: boolean; hasJson?: boolean; startedBy?: string; }
+interface ActivityEvent {id: string; at: string; user: string; role: string; action: string; outcome: string; status: number; runId: string; filename: string; target: string; details: Record<string, string | number | boolean>;}
+interface ActivityData {rows: ActivityEvent[]; total: number; page: number; pages: number; pageSize: number; actions: {value: string; label: string}[]; warning?: string;}
+/** A JSON file in Cloud Storage, <Asset>/Final_Dataset/<name> or <Asset>/Pending/<name> (Existing files on the Run page). */
+interface Source { id: string; name: string; bytes: number; asset: string; uri: string; updated?: string; sent?: SentFile; }
+/** A file sent to <Asset>/Pending/ after its SOT validation passed. LOADED once a run has loaded the whole file. */
+/** A file the portal sent to a Pending or Final_Dataset folder. sotRunId names the run whose SOT check it passed, when not runId. */
+interface SentFile { uri: string; name: string; asset: string; bytes: number; records: number; runId: string; sotRunId?: string; sentBy: string; sentAt: string; sotStatus: string; sourceId: string; status?: 'READY' | 'LOADED'; loadedRunId?: string; loadedBy?: string; loadedAt?: string; acceptedFindings?: {groups: number; runId: string}; }
+/** Admins: the files ready to push to the database, and how many arrived since this admin last opened the list. */
+interface PendingNotices { unread: number; items: SentFile[]; }
 interface ListingRow { rowNumber: number; recordId: string; asset: string; title: string; }
 interface ListingPage { previewId: string; filename: string; totalRecords: number; matchingRecords: number; rows: ListingRow[]; page: number; pages: number; pageSize: number; }
 interface ReviewRow { id: string; recordId: string; table: string; field: string; sourceColumn?: string; status?: string; originalValue: unknown; actualValue: unknown; expectedValue: unknown; correctionValue: unknown; correctionNumberText?: string; reason: string; editable: boolean; editReason: string; corrected: boolean; checks: {rule: string; reason: string; expected: unknown}[]; }
@@ -26,7 +44,7 @@ interface ReviewRecord { id: string; recordId: string; rowNumber: number | null;
 interface ReviewData { runId: string; version: number; total: number; findingCount: number; editableCount: number; page: number; pages: number; hasSource: boolean; rows: ReviewRow[]; records: ReviewRecord[]; passedRecords: number; failedRecords: number; uncheckedRecords: number; history: {version: number; at: string; changes: {recordId: string; field: string; before: unknown; after: unknown}[]}[]; }
 interface CorrectionInput { type: string; text: string; }
 interface ReviewPreparing { preparing: true; runId: string; message: string; }
-interface Preview { columns: string[]; rows: string[][]; truncated?: boolean; kind?: string; title?: string; findings?: number; downloadIncludesAllFindings?: boolean; affectedIdCounts?: number[]; initialIdPages?: AffectedIdsPage[]; rowIndices?: number[]; totalRows?: number; page?: number; pages?: number; sourceVersion?: string; ignoredCount?: number; activeCount?: number; showingIgnored?: boolean; }
+interface Preview { columns: string[]; rows: string[][]; truncated?: boolean; kind?: string; title?: string; findings?: number; downloadIncludesAllFindings?: boolean; affectedIdCounts?: number[]; initialIdPages?: AffectedIdsPage[]; rowIndices?: number[]; totalRows?: number; page?: number; pages?: number; sourceVersion?: string; ignoredCount?: number; activeCount?: number; showingIgnored?: boolean; onlyFindings?: boolean; checks?: number; records?: number; }
 interface AffectedIdsPage { row: number; page: number; pageSize: number; total: number; unfilteredTotal?: number; search?: string; pages: number; affected_ids: string[]; }
 interface AffectedIdsState { busy: boolean; error?: string; value?: AffectedIdsPage; }
 interface MappingFile {name: string; bytes: number; sha256: string;}
@@ -36,6 +54,34 @@ interface CloudSqlCatalog {project: string; instances: {name: string; region: st
 const ASSETS = ['all', 'artwork', 'watch', 'jewelry', 'card', 'car', 'jet', 'memorabilia', 'gpu'];
 const isActive = (r: Run) => ['QUEUED', 'RUNNING'].includes(r.status);
 const modeLabel = (mode: string) => ({load: 'Load JSON to database', input: 'SOT & JSON QA', check: 'Full pipeline', database: 'Database QA'}[mode] || mode);
+/** Badge key for a run: its stored status, except that a failed run shows whether its checks found problems or its execution stopped. */
+const runStatus = (run: Run) => run.status !== 'FAILED' ? run.status : (run.outcome ? run.outcome === 'stopped' : !!run.error?.trim()) ? 'STOPPED' : 'FINDINGS';
+/** The name a file was sent to the bucket under. When that name was taken, QaService.send stored the copy as
+ *  "<name>_<run id>.json"; the run ID is shown on its own for every file instead, so all of them read the same way. */
+const pendingDisplayName = (entry: {name: string; runId?: string}) => {
+  const suffix = '_' + entry.runId + '.json';
+  return entry.runId && entry.name.length > suffix.length && entry.name.endsWith(suffix) ? entry.name.slice(0, -suffix.length) + '.json' : entry.name;
+};
+/** The JSON QA results CSV lists only the checks that did not pass, so an empty one is a clean file, not a missing report.
+ *  Says how many checks ran (the run's counts, which QaService adds as checks and records); '' when that is not known. */
+const checksSummary = (data: {onlyFindings?: boolean; checks?: number; records?: number; findings?: number}) => {
+  if (!data.onlyFindings || !data.checks) return '';
+  const count = (n: number, word: string) => n.toLocaleString('en-US') + ' ' + word + (n === 1 ? '' : 's');
+  const records = count(data.records ?? 0, 'record');
+  return data.findings
+    ? `${count(data.checks, 'check')} ran on ${records}; ${(data.findings).toLocaleString('en-US')} did not pass. Only those are listed here, not the checks that passed.`
+    : `${data.checks === 1 ? 'The 1 check' : 'All ' + count(data.checks, 'check')} passed on ${records}. Only checks that did not pass are listed here, so this report is empty.`;
+};
+/** What each run report holds, shown when its row is hovered or focused. Keyed by the report types QaService.reports() returns. */
+const REPORT_INFO: Record<string, {title: string; about: string; csv: string; json?: string}> = {
+  'QA JSON report': {title: 'SOT findings', about: 'Every problem the SOT check found in the whole file, measured against the source-of-truth rules for this asset type. Ignored columns are left out of the preview and both downloads.', csv: 'One row per column and issue (problematic_key, issue), with the IDs of the listings it affects (affected_ids).', json: 'The same findings in the SOT checker\'s original structure.'},
+  'Run summary': {title: 'Run summary', about: 'The whole run on one sheet.', csv: 'The first row describes the run: file, mode, asset type, start and end times, record counts, and the SOT and QA results. Each row after it groups the results of one stage, column and failure type, with the records affected, example values and IDs, and the suggested action.'},
+  'Detailed findings': {title: 'Detailed findings', about: 'Every individual result from each stage of the run, in one table.', csv: 'One row per record and field: the stage, status and severity, the actual and expected value, the message, the suggested action and the rule it came from.', json: 'The evidence the checks recorded for these results.'},
+  'Loading results': {title: 'Loading results', about: 'What the loader did with each record it handled in this run.', csv: 'One row per record: loaded, skipped because its JSON ID was already in the database, or failed, with the new listing ID and the loader\'s message.', json: 'The loading summary and the result for every record.'},
+  'Database QA results': {title: 'Database QA results', about: 'Read-only checks of the records stored in the database. In a Full pipeline run, the stored values are compared with the uploaded JSON.', csv: 'One row per listing and field checked (json_id, table, column): the expected and stored value, the status and the reason.', json: 'The evidence: every result, the database queries that ran, and the records found or missing.'},
+  'JSON QA results': {title: 'JSON QA results', about: 'The configured file checks, run on the uploaded JSON without reading the database.', csv: 'One row per record, column and rule that did not pass: the rule, category and severity, the actual and expected value, and the message.', json: 'The evidence: the QA summary, every finding and the validators that ran.'},
+  'Execution failure': {title: 'Execution failure', about: 'Why the run stopped before it finished. It holds no findings: fix the cause, then rerun.', csv: 'One row: the run, its mode and asset type, and the error that stopped it.'},
+};
 
 @Component({selector: 'ui-icon', standalone: true, template: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path [attr.d]="paths[name] || paths['file']"/></svg>`})
 class Icon {
@@ -58,27 +104,31 @@ class Icon {
     logout: 'M10 4H4v16h6 M14 8l4 4-4 4 M8 12h12',
     plus: 'M12 5v14 M5 12h14', edit: 'm15 4 5 5 M4 20l5-1L20 8a2 2 0 0 0-5-5L4 15z', chevron: 'm9 5 7 7-7 7', info: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z M12 11v6 M12 7h.01',
     code: 'm8 7-5 5 5 5 m8-10 5 5-5 5 M14 4l-4 16', folder: 'M3 5h6l2 3h10v12H3z', terminal: 'm4 6 5 6-5 6 M12 18h8',
-    warning: 'm12 3 10 18H2z M12 9v5 M12 17h.01', menu: 'M4 6h16 M4 12h16 M4 18h16', stop: 'M6 6h12v12H6z'
+    warning: 'm12 3 10 18H2z M12 9v5 M12 17h.01', menu: 'M4 6h16 M4 12h16 M4 18h16', stop: 'M6 6h12v12H6z',
+    bell: 'M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9 M13.7 21a2 2 0 0 1-3.4 0'
   };
 }
 
 @Component({selector: 'status-badge', standalone: true, template: `<span class="badge" [class]="'badge ' + status.toLowerCase()"><span class="status-dot"></span>{{labels[status] || status}}</span>`})
 class Badge {
   @Input() status = 'PENDING';
-  labels: Record<string, string> = {PASSED: 'Passed', FAILED: 'Failed', RUNNING: 'Running', QUEUED: 'Queued', WARNING: 'Warning', CANCELLED: 'Cancelled', ARCHIVED: 'Archived', PENDING: 'Pending', SKIPPED: 'Skipped', NOT_CHECKED: 'Not checked', IGNORED: 'Ignored'};
+  labels: Record<string, string> = {PASSED: 'Passed', FAILED: 'Failed', FINDINGS: 'Completed with findings', STOPPED: 'Stopped', RUNNING: 'Running', QUEUED: 'Queued', WARNING: 'Warning', CANCELLED: 'Cancelled', ARCHIVED: 'Archived', PENDING: 'Pending', SKIPPED: 'Skipped', NOT_CHECKED: 'Not checked', IGNORED: 'Ignored'};
 }
 
 @Injectable({providedIn: 'root'})
 class Portal {
+  private router = inject(Router);
   user = signal<PortalUser | null>(null); authReady = signal(false); setupRequired = signal(false); authError = signal('');
   isAdmin = computed(() => this.user()?.role === 'ADMIN');
   private csrfToken = '';
   canRun(mode: string) { return !!this.user() && (this.isAdmin() || ['input', 'database'].includes(mode)); }
   runs = signal<Run[]>([]);
   reports = signal<Report[]>([]);
+  databaseQaReports = computed(() => this.reports().filter(report => report.type === 'Database QA results'));
   selected = signal<Run | null>(null);
   loaded = signal(false);
   online = signal(false);
+  connectionError = signal('');
   engine = signal(false);
   maxUploadMB = signal(1024);
   toast = signal('');
@@ -88,6 +138,19 @@ class Portal {
   active = computed(() => this.runs().find(isActive));
   passed = computed(() => this.runs().filter(r => r.status === 'PASSED').length);
   failed = computed(() => this.runs().filter(r => r.status === 'FAILED').length);
+  findings = computed(() => this.runs().filter(r => runStatus(r) === 'FINDINGS').length);
+  stopped = computed(() => this.runs().filter(r => runStatus(r) === 'STOPPED').length);
+  databaseStatus = signal<DatabaseStatus | null>(null);
+  databaseChecking = signal(false);
+  /** The Run page has a database mode selected: the top bar shows the database pill. */
+  databaseInUse = signal(false);
+  /** The database pill's popover. It opens by itself when a check finds the database unusable. */
+  databasePanelOpen = signal(false);
+  private databaseCheck: Promise<DatabaseStatus> | null = null;
+  /** Admins: files that passed SOT and wait in Pending folders (the top-bar bell). */
+  pendingNotices = signal<PendingNotices | null>(null);
+  pendingPanelOpen = signal(false);
+  private pendingCheckedAt = 0;
   rate = computed(() => {
     const completed = this.runs().filter(r => ['PASSED', 'FAILED', 'WARNING'].includes(r.status));
     return completed.length ? (this.passed() / completed.length * 100).toFixed(1) : null;
@@ -110,24 +173,99 @@ class Portal {
   async signIn(username: string, password: string) {
     await this.loadSession();
     await this.api('/auth/login', {method: 'POST', body: new URLSearchParams({username, password})});
+    // Reset the previous user's route before publishing the newly signed-in session.
+    await this.router.navigateByUrl('/', {replaceUrl: true});
     await this.loadSession();
   }
   async signOut() {
     try { await this.api('/auth/logout', {method: 'POST'}); this.clearSession(); await this.loadSession(); }
     catch (e) { this.notify(e); }
   }
-  private clearSession() { this.user.set(null); this.runs.set([]); this.reports.set([]); this.selected.set(null); this.preview.set(null); this.online.set(false); this.loaded.set(false); }
-  async api<T>(url: string, options?: RequestInit): Promise<T> {
+  private clearSession() { this.pendingNotices.set(null); this.pendingPanelOpen.set(false); this.pendingCheckedAt = 0; this.databaseStatus.set(null); this.databaseInUse.set(false); this.databasePanelOpen.set(false); this.user.set(null); this.runs.set([]); this.reports.set([]); this.selected.set(null); this.preview.set(null); this.online.set(false); this.loaded.set(false); this.connectionError.set(''); }
+  async api<T>(url: string, options?: RequestInit, onUploadProgress?: (progress: UploadProgress) => void): Promise<T> {
     const headers = new Headers(options?.headers);
+    const clientReference = 'WEB-' + crypto.randomUUID();
+    headers.set('X-Client-Request-ID', clientReference);
     if (options?.method && !['GET', 'HEAD', 'OPTIONS'].includes(options.method.toUpperCase()) && this.csrfToken) headers.set('X-CSRF-TOKEN', this.csrfToken);
-    const response = await fetch('/api' + url, {...options, headers});
+    let response: Response;
+    try { response = onUploadProgress && options?.body instanceof FormData
+      ? await this.sendUpload(url, options, headers, onUploadProgress)
+      : await fetch('/api' + url, {...options, headers}); }
+    catch (e) { throw this.requestFailure((e as Error | null)?.name === 'AbortError' || (e as Error | null)?.name === 'TimeoutError' ? 'timeout' : 'connection', url, options, clientReference); }
+    const serverReference = response.headers.get('X-Request-ID');
+    const reference = serverReference && /^REQ-[0-9a-f-]{36}$/i.test(serverReference) ? serverReference : clientReference;
     if (!response.ok) {
-      if (response.status === 401 && url !== '/auth/login') this.clearSession();
-      let body: {message?: string; detail?: string} = {};
+      let body: {message?: string; detail?: string} | null = {};
       try { body = await response.json(); } catch { /* Show a useful HTTP error for non-JSON proxy failures. */ }
-      throw new Error(body.message || body.detail || `Request failed (${response.status}). Check that the Spring Boot backend is running.`);
+      const reason = typeof body?.message === 'string' ? body.message : typeof body?.detail === 'string' ? body.detail : '';
+      const failure = this.requestFailure('http', url, options, reference, response.status, reason);
+      if (response.status === 401 && url !== '/auth/login') this.clearSession();
+      throw failure;
     }
-    return response.status === 204 ? undefined as T : response.json();
+    if (response.status === 204) return undefined as T;
+    try { return await response.json(); }
+    catch { throw this.requestFailure('response', url, options, reference); }
+  }
+  private sendUpload(url: string, options: RequestInit, headers: Headers, progress: (value: UploadProgress) => void): Promise<Response> {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      let loaded = 0, total: number | undefined;
+      const signal = options.signal;
+      const abort = () => xhr.abort();
+      const cleanup = () => signal?.removeEventListener('abort', abort);
+      const failure = (name: string, message: string) => { cleanup(); reject(Object.assign(new Error(message), {name})); };
+      xhr.upload.onprogress = event => {
+        loaded = Math.max(loaded, event.loaded);
+        if (event.lengthComputable && event.total > 0) total = event.total;
+        progress({loaded, total, complete: false});
+      };
+      xhr.upload.onload = event => {
+        loaded = Math.max(loaded, event.loaded);
+        if (event.lengthComputable && event.total > 0) total = event.total;
+        progress({loaded, total, complete: true});
+      };
+      xhr.onload = () => {
+        cleanup();
+        if (!xhr.status) { failure('TypeError', 'Connection interrupted'); return; }
+        try {
+          const responseHeaders = new Headers();
+          const reference = xhr.getResponseHeader('X-Request-ID');
+          if (reference) responseHeaders.set('X-Request-ID', reference);
+          resolve(new Response(xhr.status === 204 ? null : xhr.responseText, {status: xhr.status, statusText: xhr.statusText, headers: responseHeaders}));
+        } catch (error) { reject(error); }
+      };
+      xhr.onerror = () => failure('TypeError', 'Connection interrupted');
+      xhr.ontimeout = () => failure('TimeoutError', 'Upload timed out');
+      xhr.onabort = () => failure('AbortError', 'Upload interrupted');
+      xhr.open(options.method || 'POST', '/api' + url);
+      xhr.withCredentials = true;
+      headers.forEach((value, key) => xhr.setRequestHeader(key, value));
+      if (signal?.aborted) { failure('AbortError', 'Upload interrupted'); return; }
+      signal?.addEventListener('abort', abort, {once: true});
+      try { xhr.send(options.body as FormData); } catch (error) { cleanup(); reject(error); }
+    });
+  }
+  private requestFailure(kind: string, url: string, options: RequestInit | undefined, reference: string, status = 0, reason = '') {
+    const writing = !!options?.method && !['GET', 'HEAD', 'OPTIONS'].includes(options.method.toUpperCase());
+    const uncertain = 'The result could not be confirmed. Refresh to check the latest status before trying again.';
+    let message: string;
+    if (kind === 'connection') message = 'Connection interrupted. ' + (writing ? uncertain : 'Check your connection, then reconnect to load the latest data.');
+    else if (kind === 'timeout' || status === 408 || status === 504) message = 'Request timed out. ' + (writing ? uncertain : 'The server took too long to respond. Try loading the data again.');
+    else if (kind === 'response') message = 'Response interrupted. ' + (writing ? uncertain : 'The response was incomplete. Refresh to load the latest data.');
+    else if (status === 401) message = url === '/auth/login' ? 'Username or password is incorrect.' : 'Your session has expired. Sign in again to continue.';
+    else if (status === 403) message = 'Access denied. Refresh the page and try again. If this continues, contact an administrator to check your permissions.';
+    else if (status === 404) message = 'Item unavailable. It may have been removed, or your account may not have access.';
+    else if (status === 413) message = 'File too large. Choose a file within the allowed upload limit.';
+    else if (status === 429) message = url === '/auth/login' ? 'Too many sign-in attempts. Wait 15 minutes, then try again.' : 'The portal is busy. Wait a moment, then try again.';
+    else if (status === 502 || status === 503) message = 'Service temporarily unavailable. ' + (writing ? uncertain : 'Wait a moment, then refresh.');
+    else if (status >= 500) message = 'Server error. ' + (writing ? uncertain : 'The portal could not complete this request. Try again shortly.');
+    else if (status === 400 || status === 409 || status === 422) {
+      const detail = reason.trim().slice(0, 500);
+      message = detail && !/Exception|Traceback|java\.|org\.spring|stack.?trace/i.test(detail) ? detail : 'Check your input. Review the information entered and try again.';
+    } else message = 'Request could not be completed. Refresh the page and try again.';
+    console.warn('Portal request issue', {reference, status, method: options?.method || 'GET', route: url.split('?')[0], kind});
+    const signInRequest = ['/auth/login', '/auth/session', '/auth/setup'].includes(url.split('?')[0]);
+    return Object.assign(new Error(message + (signInRequest ? '' : ' Reference: ' + reference + '.')), {referenceId: reference, status});
   }
   async refresh() {
     if (this.refreshing || !this.user()) return;
@@ -137,23 +275,60 @@ class Portal {
         this.api<{engineAvailable: boolean; bridgeAvailable: boolean; maxUploadMB?: number}>('/health'), this.api<Run[]>('/runs'), this.api<Report[]>('/reports')
       ]);
       if (!this.user()) return;
-      this.online.set(true); this.engine.set(health.engineAvailable && health.bridgeAvailable);
+      this.online.set(true); this.connectionError.set(''); this.engine.set(health.engineAvailable && health.bridgeAvailable);
       this.maxUploadMB.set(health.maxUploadMB || 1024);
       this.runs.set(runs); this.reports.set(reports);
+      if (this.selected() && !runs.some(run => run.id === this.selected()!.id)) this.selected.set(null);
+      if (this.preview() && !reports.some(report => report.id === this.preview()!.report.id)) this.preview.set(null);
       const session = await this.api<{user: PortalUser | null; csrfToken: string}>('/auth/session');
       this.user.set(session.user); this.csrfToken = session.csrfToken;
+      if (this.isAdmin() && Date.now() - this.pendingCheckedAt > 15000) void this.loadPendingNotices();
       const id = this.selected()?.id || runs.find(isActive)?.id;
       if (id) await this.openRun(id);
-    } catch { this.online.set(false); }
+    } catch (e) { this.online.set(false); this.connectionError.set((e as Error).message || 'Live data could not be updated. Reconnect to try again.'); }
     finally { this.loaded.set(true); this.refreshing = false; }
   }
   async openRun(id: string) {
     if (this.selected()?.id !== id) this.selected.set(null);
-    try { this.selected.set(await this.api<Run>('/runs/' + encodeURIComponent(id))); }
-    catch (e) { this.notify(e); }
+    try { const run = await this.api<Run>('/runs/' + encodeURIComponent(id)); if (run.live) run.live.receivedAt = Date.now(); this.selected.set(run); }
+    catch (e) { this.online.set(false); this.connectionError.set((e as Error).message); this.notify(e); }
   }
   async cancel(id: string) {
     try { this.selected.set(await this.api<Run>('/runs/' + id + '/cancel', {method: 'POST'})); await this.refresh(); }
+    catch (e) { this.notify(e); }
+  }
+  /**
+   * Whether the database that runs use is reachable (a read-only SELECT 1 on the server). A recent reachable result is
+   * reused; anything else is checked again. Callers share one request. A failed request leaves the status unknown.
+   */
+  checkDatabase(maxAgeMs = 30000): Promise<DatabaseStatus> {
+    const current = this.databaseStatus();
+    if (current?.reachable && Date.now() - current.receivedAt < maxAgeMs) return Promise.resolve(current);
+    if (!this.databaseCheck) {
+      this.databaseChecking.set(true);
+      this.databaseCheck = this.api<Omit<DatabaseStatus, 'receivedAt'>>('/database/status')
+        .then(status => ({...status, receivedAt: Date.now()}), (e: unknown) => ({reachable: null, message: (e as Error).message, receivedAt: Date.now()}))
+        .then(status => {
+          this.databaseStatus.set(status);
+          if (status.reachable !== true && this.databaseInUse()) this.databasePanelOpen.set(true);
+          return status;
+        })
+        .finally(() => { this.databaseCheck = null; this.databaseChecking.set(false); });
+    }
+    return this.databaseCheck;
+  }
+  /** The bell's list. A failed request keeps the last list: the bell is a reminder, the Pending folders are the record. */
+  async loadPendingNotices() {
+    if (!this.isAdmin()) { this.pendingNotices.set(null); return; }
+    this.pendingCheckedAt = Date.now();
+    try { this.pendingNotices.set(await this.api<PendingNotices>('/pending')); } catch { /* Tried again on a later refresh. */ }
+  }
+  /** Opening the list marks its files as seen by this admin. They stay listed until a run loads them. */
+  async togglePendingPanel() {
+    const open = !this.pendingPanelOpen();
+    this.pendingPanelOpen.set(open);
+    if (!open) return;
+    try { this.pendingNotices.set(await this.api<PendingNotices>('/pending/read', {method: 'POST'})); this.pendingCheckedAt = Date.now(); }
     catch (e) { this.notify(e); }
   }
   async showPreview(report: Report) {
@@ -168,9 +343,22 @@ class Portal {
   }
   asset(value: string) { return value === 'all' ? 'All assets' : value === 'gpu' ? 'GPU' : value.charAt(0).toUpperCase() + value.slice(1); }
   mode = modeLabel;
+  runStatus = runStatus;
   activeRun = isActive;
   size(bytes: number) { return bytes > 1024 * 1024 ? (bytes / 1024 / 1024).toFixed(1) + ' MB' : (bytes / 1024).toFixed(1) + ' KB'; }
   reportType(report: Report) { return report.type === 'QA JSON report' ? 'SOT findings' : report.type; }
+  reportInfo(report: Report) { return REPORT_INFO[report.type] ?? null; }
+  pendingName = pendingDisplayName;
+  /** Opens a report's description above its row when the window has no room for it below, and clears an Escape. */
+  placeReportTip(event: Event) {
+    const row = (event.currentTarget as HTMLElement).parentElement, tip = row?.querySelector<HTMLElement>('.report-tip');
+    if (!row || !tip) return;
+    const box = row.getBoundingClientRect(), height = tip.offsetHeight + 12;
+    row.classList.remove('tip-off');
+    row.classList.toggle('tip-above', box.bottom + height > window.innerHeight && box.top - height > 72);
+  }
+  hideReportTip(event: Event) { (event.currentTarget as HTMLElement).parentElement?.classList.add('tip-off'); }
+  userLabel(username?: string) { return username?.trim().split('@')[0] || 'Not recorded'; }
   duration(run: Run) {
     // A resumed run does not count the time it spent stopped.
     const idle = (run.resumes || []).reduce((total, resume) => total + (resume.previousCompletedAt ? Math.max(0, Date.parse(resume.at) - Date.parse(resume.previousCompletedAt)) : 0), 0);
@@ -202,8 +390,8 @@ class LoginPage {
 }
 
 @Component({selector: 'run-table', standalone: true, imports: [CommonModule, RouterLink, Icon, Badge], template: `
-  <div class="table-scroll"><table><thead><tr><th>JSON file / source</th><th>Asset type</th><th>Status</th><th>Started</th><th>Duration</th><th><span class="sr-only">Details</span></th></tr></thead><tbody>
-  @for (run of rows; track run.id) {<tr><td><a class="file-link" [routerLink]="['/runs', run.id]"><span class="file-symbol"><ui-icon [name]="run.mode === 'database' ? 'database' : 'file'"/></span><span><strong>{{run.filename}}</strong><small>{{run.id}} <span class="middot">·</span> {{p.mode(run.mode)}}</small></span></a></td><td>{{p.asset(run.asset)}}</td><td><status-badge [status]="run.status"/></td><td>{{run.startedAt | date:'MMM d, h:mm a'}}</td><td class="mono">{{p.duration(run)}}</td><td><a class="icon-button" [routerLink]="['/runs', run.id]" [attr.aria-label]="'Open ' + run.id"><ui-icon name="chevron"/></a></td></tr>}
+  <div class="table-scroll"><table class="execution-table"><thead><tr><th>JSON file / source</th><th>User</th><th>Asset type</th><th>Status</th><th>Started</th><th>Duration</th><th><span class="sr-only">Details</span></th></tr></thead><tbody>
+  @for (run of rows; track run.id) {<tr><td><a class="file-link" [routerLink]="['/runs', run.id]"><span class="file-symbol"><ui-icon [name]="run.mode === 'database' ? 'database' : 'file'"/></span><span><strong>{{run.filename}}</strong><small>{{run.id}} <span class="middot">·</span> {{p.mode(run.mode)}}</small></span></a></td><td class="execution-user">{{p.userLabel(run.startedBy)}}</td><td>{{p.asset(run.asset)}}</td><td><status-badge [status]="p.runStatus(run)"/></td><td>{{run.startedAt | date:'MMM d, h:mm a'}}</td><td class="mono">{{p.duration(run)}}</td><td><a class="icon-button" [routerLink]="['/runs', run.id]" [attr.aria-label]="'Open ' + run.id"><ui-icon name="chevron"/></a></td></tr>}
   </tbody></table></div>
   @if (!rows.length) {<div class="empty"><span class="empty-icon"><ui-icon name="history"/></span><h3>{{emptyTitle}}</h3><a routerLink="/run" class="button secondary"><ui-icon name="play"/> Load JSON</a></div>}
 `})
@@ -214,7 +402,7 @@ class RunTable { p = inject(Portal); @Input() rows: Run[] = []; @Input() emptyTi
   <div class="kpi-grid">
     <article class="kpi"><div class="kpi-top"><span>Total executions</span><ui-icon name="layers"/></div><strong>{{p.runs().length | number}}</strong><small>Across this workspace</small></article>
     <article class="kpi"><div class="kpi-top"><span>Successful runs</span><ui-icon name="check"/></div><strong>{{p.passed() | number}}</strong><small>Completed with a Passed result</small></article>
-    <article class="kpi"><div class="kpi-top"><span>Failed runs</span><ui-icon name="warning"/></div><strong>{{p.failed() | number}}</strong><small>Review findings and execution logs</small></article>
+    <article class="kpi"><div class="kpi-top"><span>Failed runs</span><ui-icon name="warning"/></div><strong>{{p.failed() | number}}</strong><small>{{p.findings() | number}} with findings <span class="middot">·</span> {{p.stopped() | number}} stopped</small></article>
     <article class="kpi"><div class="kpi-top"><span>Success rate</span><ui-icon name="chart"/></div><strong>{{p.rate() || '—'}}<span class="unit">{{p.rate() ? '%' : ''}}</span></strong><small>Of completed executions</small></article>
   </div>
   <div class="overview-grid">
@@ -259,8 +447,8 @@ class Dashboard {
     const end = new Date(date); end.setDate(end.getDate() + 1);
     const runs = this.p.runs().filter(r => Date.parse(r.startedAt) >= date.getTime() && Date.parse(r.startedAt) < end.getTime());
     const key = date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0');
-    const labels: Record<string, string> = {PASSED: 'Passed', FAILED: 'Failed', WARNING: 'Warnings', CANCELLED: 'Cancelled', RUNNING: 'Running', QUEUED: 'Queued'};
-    const breakdown = Object.entries(labels).map(([status, label]) => ({label, count: runs.filter(run => run.status === status).length})).filter(row => row.count > 0);
+    const labels: Record<string, string> = {PASSED: 'Passed', WARNING: 'Warnings', FINDINGS: 'Completed with findings', STOPPED: 'Stopped', CANCELLED: 'Cancelled', RUNNING: 'Running', QUEUED: 'Queued'};
+    const breakdown = Object.entries(labels).map(([status, label]) => ({label, count: runs.filter(run => runStatus(run) === status).length})).filter(row => row.count > 0);
     return {key, label: date.toLocaleDateString('en-US', this.range() === 7 ? {weekday: 'short'} : {month: 'short', day: 'numeric'}), fullLabel: date.toLocaleDateString('en-US', {weekday: 'short', month: 'short', day: 'numeric'}), total: runs.length, breakdown};
   }));
   max = computed(() => Math.max(1, ...this.days().map(d => d.total)));
@@ -269,8 +457,9 @@ class Dashboard {
 
 @Component({selector: 'qa-review', standalone: true, imports: [CommonModule, FormsModule, UiSelect, Icon, RouterLink, Badge], templateUrl: './qa-review.html'})
 class QaReview {
-  statusOptions = [{value: 'all', label: 'All rows'}, {value: 'FAILED', label: 'Failed'}, {value: 'PASSED', label: 'Passed'}, {value: 'NOT_CHECKED', label: 'Not checked'}, {value: 'IGNORED', label: 'Ignored'}];
   typeOptions = [{value: 'string', label: 'Text'}, {value: 'number', label: 'Number'}, {value: 'boolean', label: 'Boolean'}, {value: 'null', label: 'Null'}, {value: 'json', label: 'JSON'}];
+  statusOptions = [{value: 'all', label: 'All rows'}, {value: 'FAILED', label: 'Failed'}, {value: 'PASSED', label: 'Passed'}, {value: 'NOT_CHECKED', label: 'Not checked'}, {value: 'IGNORED', label: 'Ignored'}];
+
   booleanOptions = [{value: '', label: 'Choose a value'}, {value: 'true', label: 'true'}, {value: 'false', label: 'false'}];
   @Input() run!: Run;
   @Input() reviewRevision = 0;
@@ -359,7 +548,7 @@ class QaReview {
       }
       const data = response as ReviewData;
       this.preparationMessage.set('');
-      if (!Array.isArray(data.records)) throw new Error('Restart Spring Boot to load the full-row QA review.');
+      if (!Array.isArray(data.records)) throw new Error('QA review unavailable. Refresh the page to load the latest review. If this continues, contact an administrator.');
       if (request === this.requestNumber && this.run.id === id) {
         this.data.set(data);
         if (!data.records.some(record => record.id === this.expanded())) { this.expanded.set(null); this.editing.set(null); }
@@ -390,26 +579,46 @@ class QaReview {
     finally { this.busy.set(''); }
   }
   async rerun() {
-    if (!this.data() || this.dirty() || this.busy() || this.p.active()) return;
+    if (this.dirty() || this.busy() || this.p.active() || (this.loading() && !!this.data())) return;
     if (!this.p.canRun(this.run.mode)) { this.error.set('Administrator access is required to rerun a workflow that pushes data.'); return; }
+    const review = this.data();
     this.error.set(''); this.busy.set('rerun');
     try {
-      const run = await this.p.api<Run>('/runs/' + this.run.id + '/rerun', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({version: this.data()!.version})});
+      const run = await this.p.api<Run>('/runs/' + this.run.id + (review ? '/rerun' : '/restart'), review
+        ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({version: review.version})}
+        : {method: 'POST'});
       this.p.selected.set(run); await this.p.refresh();
       if (this.router.url.startsWith('/runs/') || this.router.url.startsWith('/qa-review')) await this.router.navigate(['/runs', run.id]);
     } catch (e) { this.error.set((e as Error).message); }
     finally { this.busy.set(''); }
   }
+  canRerun() {
+    return !this.dirty() && !this.busy() && !this.p.active() && this.p.canRun(this.run.mode)
+      && (!this.loading() || !this.data());
+  }
+  rerunHelp() {
+    if (!this.p.canRun(this.run.mode)) return 'Administrator access is required to rerun a workflow that pushes data.';
+    if (this.p.active()) return 'Wait for the active pipeline to finish before starting another run.';
+    if (this.dirty()) return 'Save corrections before rerunning QA.';
+    if (this.loading() && this.data()) return 'Wait for QA Review to finish refreshing before rerunning.';
+    if (!this.data() && this.run.mode === 'database') return 'Rerun from start checks this execution’s selected database records again.';
+    return this.data() ? 'Rerun QA with the saved corrections and Ignore decisions.'
+      : 'Rerun from start uses this execution’s original input and saved Ignore decisions.';
+  }
   canResume() {
-    return !!this.data() && !!this.run.resume?.available && this.data()!.version === 0
-      && !this.dirty() && !this.busy() && !this.loading() && !this.p.active() && this.p.canRun(this.run.mode);
+    return !!this.run.resume?.available && (this.data()?.version || 0) === 0
+      && !this.dirty() && !this.busy() && (!this.loading() || !this.data()) && !this.p.active() && this.p.canRun(this.run.mode);
   }
   resumeHelp() {
+    if (!this.p.canRun(this.run.mode)) return 'Administrator access is required to resume a workflow that pushes data.';
+    if (this.p.active()) return 'Wait for the active pipeline to finish before resuming this run.';
+    if (this.dirty()) return 'Save corrections and rerun QA to validate the corrected JSON.';
     if ((this.data()?.version || 0) > 0) return 'Saved corrections require Rerun QA so the corrected JSON is validated again.';
+    if (this.loading() && this.data()) return 'Wait for QA Review to finish refreshing before resuming.';
     return this.run.resume?.available
       ? 'Resume continues this run from ' + this.run.resume.label + ' using its retained source. Completed SOT validation is kept.'
         + (this.run.resume.stage === 'qa' && this.run.mode === 'check' ? ' Database loading is not repeated.' : '')
-      : this.run.resume?.reason || '';
+      : '';
   }
   async resume() {
     if (!this.canResume()) return;
@@ -451,11 +660,17 @@ class QaReviewPage {
 
 @Component({selector: 'run-monitor', standalone: true, imports: [CommonModule, Icon, Badge], template: `
   @if (p.selected(); as run) {
-    <section class="panel monitor"><div class="panel-heading"><div><div class="eyebrow">{{run.id}}</div><h2>{{run.filename}}</h2><p>{{p.mode(run.mode)}} <span class="middot">·</span> {{p.asset(run.asset)}} <span class="middot">·</span> {{p.duration(run)}}@if (lastResume(run); as resumed) { <span class="middot">·</span> Resumed {{resumed.at | date:'MMM d, h:mm a'}}}</p></div><div class="inline"><status-badge [status]="run.status"/>@if (p.activeRun(run)) {<button class="button danger-outline small" (click)="p.cancel(run.id)"><ui-icon name="stop"/> Cancel run</button>}</div></div>
+    <section class="panel monitor"><div class="panel-heading"><div><div class="eyebrow">{{run.id}}</div><h2>{{run.filename}}</h2><p>{{p.mode(run.mode)}} <span class="middot">·</span> {{p.asset(run.asset)}}@if (!p.activeRun(run)) { <span class="middot">·</span> {{p.duration(run)}}@if (lastResume(run); as resumed) { <span class="middot">·</span> Resumed {{resumed.at | date:'MMM d, h:mm a'}}}}</p></div><div class="inline"><status-badge [status]="p.runStatus(run)"/>@if (p.activeRun(run)) {<button class="button danger-outline small" (click)="p.cancel(run.id)"><ui-icon name="stop"/> Cancel run</button>}</div></div>
+      @if (p.activeRun(run)) {
+        @let state = liveStatus(run);
+        @if (!state.normal) {<div class="live-notice" [class.delayed]="state.delayed" role="status"><span class="live-notice-icon" aria-hidden="true"><ui-icon [name]="state.delayed ? 'warning' : 'clock'"/></span><div><strong>{{state.title}}</strong><p>{{state.message}}</p></div></div>}
+      }
       <div class="monitor-body"><div class="stage-list">@for (stage of run.stages; track stage.id; let i = $index) {
-        <div class="stage-row" [class]="'stage-row ' + stage.status.toLowerCase()"><span class="stage-indicator">@if (stage.status === 'PASSED' || stage.status === 'WARNING') {<ui-icon name="check"/>} @else if (stage.status === 'FAILED') {<ui-icon name="close"/>} @else if (stage.status === 'RUNNING') {<span class="spinner"></span>} @else {<span>{{i + 1}}</span>}</span><div class="stage-content"><strong>{{stage.label}}</strong><p>{{stage.message || descriptions[stage.id]}}</p></div><status-badge [status]="stage.status"/></div>
+        <div class="stage-row" [class]="'stage-row ' + stage.status.toLowerCase()"><span class="stage-indicator">@if (stage.status === 'PASSED' || stage.status === 'WARNING') {<ui-icon name="check"/>} @else if (stage.status === 'FAILED') {<ui-icon name="close"/>} @else if (stage.status === 'RUNNING') {<span class="spinner"></span>} @else {<span>{{i + 1}}</span>}</span><div class="stage-content"><strong>{{stage.label}}</strong><p>{{stage.message || descriptions[stage.id]}}</p>
+          @if (stage.status === 'RUNNING' && p.activeRun(run) && hasRecordProgress(run)) {<div class="stage-progress">@if (progressPercent(run); as percent) {<div class="stage-progress-track" role="progressbar" [attr.aria-label]="stage.label + ': records processed'" aria-valuemin="0" aria-valuemax="100" [attr.aria-valuenow]="percent.value" [attr.aria-valuetext]="recordProgress(run)"><span [style.width.%]="percent.value"></span></div>}<small>{{recordProgress(run)}} records{{stage.id === 'sot' ? ' · validating the entire uploaded file' : ' processed'}}</small></div>}
+        </div><status-badge [status]="stage.status"/></div>
       }</div><div class="execution-summary"><span>Records selected<strong>{{run.counts.records | number}}</strong></span><span>{{run.mode === 'load' ? 'Loaded' : 'Checks executed'}}<strong>{{(run.mode === 'load' ? run.counts.loaded || 0 : run.counts.checks) | number}}</strong></span><span>{{run.mode === 'load' ? 'Duplicates skipped' : 'Passed checks'}}<strong class="green-text">{{(run.mode === 'load' ? run.counts.skipped || 0 : run.counts.passed) | number}}</strong></span><span>{{run.mode === 'load' ? 'Failed records' : 'Findings'}}<strong [class.red-text]="run.counts.failed > 0">{{run.counts.failed | number}}</strong></span></div></div>
-      @if (run.counts.warnings > 0) {<div class="sot-warning-notice" role="status"><ui-icon name="warning"/><div><strong>{{run.counts.warnings | number}} warnings</strong><p>Review the summary and detailed report below. Accepted historical source names do not block database QA.</p></div></div>}
+      @if (run.counts.warnings > 0) {<div class="sot-warning-notice" role="status"><ui-icon name="warning"/><div><strong>{{run.counts.warnings | number}} warnings</strong><p>Review the summary and detailed report below.</p></div></div>}
       @if (run.mode === 'load' && run.counts.not_processed) {<div class="file-metadata">{{run.counts.not_processed | number}} records were not processed.</div>}
       @if (run.status === 'FAILED' || run.status === 'CANCELLED') {<div class="error-box" role="alert"><ui-icon name="warning"/><div>
         @if (memoryFailure(run); as memory) {
@@ -465,28 +680,83 @@ class QaReviewPage {
           @if (run.mode === 'check' || run.mode === 'input') {<p>The listing limit applies after full-file SOT validation. Selecting fewer listings still validates the entire uploaded file.</p>}
           <p>For the full dataset, ask an administrator to increase server RAM or reduce the pipeline's memory usage. Rerunning the same file without a change may fail again.</p>
         } @else {
-          <strong>{{run.status === 'CANCELLED' ? 'Execution cancelled' : run.error ? 'Execution stopped' : 'Pipeline failed'}}</strong>@if (run.error) {<p>{{failureMessage(run)}}</p>}
+          <strong>{{run.status === 'CANCELLED' ? 'Execution cancelled' : p.runStatus(run) === 'STOPPED' ? 'Execution stopped' : 'Completed with findings'}}</strong>@if (run.error) {<p>{{failureMessage(run)}}</p>} @else if (run.status === 'FAILED') {<p>{{findingsMessage(run)}}</p>}
         }
         @if (run.resume; as resume) {<div class="stopped-actions">
-          <button type="button" class="button primary small" [disabled]="!canStart(run) || !resume.available" (click)="start(run, 'resume')"><ui-icon name="play"/> {{busy() === 'resume' ? 'Resuming…' : resume.available ? 'Resume from ' + resume.label : 'Resume'}}</button>
-          <button type="button" class="button secondary small" [disabled]="!canStart(run)" (click)="start(run, 'restart')"><ui-icon name="refresh"/> {{busy() === 'restart' ? 'Starting…' : 'Rerun from start'}}</button>
+          @if (resume.available) {<button type="button" class="button primary small" [disabled]="!canStart(run)" (click)="start(run, 'resume')"><ui-icon name="play"/> {{busy() === 'resume' ? 'Resuming…' : 'Resume from ' + resume.label}}</button>}
+          <button type="button" class="button small" [class.primary]="!resume.available" [class.secondary]="resume.available" [disabled]="!canStart(run)" (click)="start(run, 'restart')"><ui-icon name="refresh"/> {{busy() === 'restart' ? 'Starting…' : 'Rerun from start'}}</button>
         </div><p class="stopped-help">{{actionHelp(run)}}</p>}
       </div></div>}
       @if (run.stateSaveWarning) {<div class="sot-warning-notice" role="status"><ui-icon name="warning"/><div><strong>Run status saving</strong><p>{{run.stateSaveWarning}}</p></div></div>}
-      <div class="log-header"><h3 class="log-title"><button type="button" class="log-toggle" [attr.aria-expanded]="logsOpenFor() === run.id" [attr.aria-controls]="'execution-logs-' + run.id" (click)="toggleLogs(run.id)"><span>Execution logs</span><span class="log-status">{{p.activeRun(run) ? 'Updating live' : 'Execution finished'}} <span class="tiny-dot" [class.green]="p.activeRun(run)"></span></span><ui-icon class="qa-review-caret" name="chevron"/></button></h3></div>
+      @if (run.finalDataset || run.pending; as sent) {<div class="pending-notice sent" role="status"><span class="pending-notice-icon" aria-hidden="true"><ui-icon name="check"/></span><div><strong>{{sentTitle(sent)}}</strong><p class="pending-uri">{{sent.uri}}</p><small>{{sentNote(run, sent)}}</small></div></div>}
+      @else if (run.sendOffer; as offer) {
+        @if (offer.available) {<div class="pending-notice"><span class="pending-notice-icon" aria-hidden="true"><ui-icon name="upload"/></span><div><strong>{{offer.target === 'Final_Dataset' ? 'Every record is in the database' : 'SOT validation passed' + (sotWarnings(run) ? ' with warnings' : '')}}</strong>@if (offer.target === 'Final_Dataset') {<p>Send the file to <span class="pending-uri">{{offer.folder}}</span> to keep it with the files already in the database.@if (offer.fromPending) { Its Pending copy stays, marked loaded.}</p>} @else {<p>Send this file to <span class="pending-uri">{{offer.folder}}</span> so an admin can push it to the database. The admins are notified.</p>}</div><button type="button" class="button primary small" [disabled]="sending()" (click)="send(run, offer.target)"><ui-icon name="upload"/> {{sending() ? 'Sending…' : 'Send to ' + offer.target}}</button></div>}
+        @else {<div class="pending-notice muted" role="note"><span class="pending-notice-icon" aria-hidden="true"><ui-icon name="info"/></span><div><strong>This file cannot go to {{offer.target}}</strong><p>{{offer.reason}}</p></div></div>}
+      }
+      <div class="log-header"><h3 class="log-title"><button type="button" class="log-toggle" [attr.aria-expanded]="logsOpenFor() === run.id" [attr.aria-controls]="'execution-logs-' + run.id" (click)="toggleLogs(run.id)"><span>Execution logs</span><span class="log-status">{{p.activeRun(run) ? p.online() ? 'Updating live' : 'Updates paused' : 'Execution finished'}} <span class="tiny-dot" [class.green]="p.activeRun(run) && p.online()"></span></span><ui-icon class="qa-review-caret" name="chevron"/></button></h3></div>
       <div class="log-console" [id]="'execution-logs-' + run.id" [hidden]="logsOpenFor() !== run.id" role="log" aria-label="Execution logs">@for (log of run.logs || []; track $index) {<div><time>{{log.at | date:'HH:mm:ss'}}</time><span>{{log.message}}</span></div>} @if (!run.logs?.length) {<div><span>Waiting for the loader…</span></div>}</div>
-      @if (reports().length) {<div class="run-artifacts"><h3><ui-icon name="folder"/> Run reports</h3>@for (report of reports(); track report.id) {<div class="artifact"><ui-icon name="file"/><span>{{report.name}}<small>{{p.reportType(report)}} <span class="middot">·</span> {{p.size(report.bytes)}}</small></span><button class="button secondary small" (click)="p.showPreview(report)"><ui-icon name="eye"/> Preview</button><a class="button secondary small" [href]="p.download(report)"><ui-icon name="download"/> CSV</a>@if (report.hasJson) {<a class="button secondary small" [href]="p.jsonDownload(report)"><ui-icon name="download"/> JSON</a>}</div>}</div>}
-      @if (run.fileSha256) {<details class="file-metadata"><summary>File details</summary><p>Original file: {{run.filename}} ({{p.size(run.fileBytes || 0)}})</p><p class="mono">SHA-256: {{run.fileSha256}}</p></details>}
+      @if (reports().length) {<div class="run-artifacts"><h3><ui-icon name="folder"/> Run reports</h3>@for (report of reports(); track report.id) {<div class="artifact"><ui-icon name="file"/>@let info = p.reportInfo(report);<span class="report-label" [attr.tabindex]="info ? 0 : null" [attr.aria-describedby]="info ? 'report-tip-' + report.id : null" (mouseenter)="p.placeReportTip($event)" (focus)="p.placeReportTip($event)" (keydown.escape)="p.hideReportTip($event)">{{report.name}}<small>{{p.reportType(report)}} <span class="middot">·</span> {{p.size(report.bytes)}}</small></span>@if (info) {<div class="report-tip" role="tooltip" [id]="'report-tip-' + report.id"><strong>{{info.title}}</strong><p>{{info.about}}</p><p><b>CSV</b> {{info.csv}}</p>@if (report.hasJson && info.json) {<p><b>JSON</b> {{info.json}}</p>}</div>}<button class="button secondary small" (click)="p.showPreview(report)"><ui-icon name="eye"/> Preview</button><a class="button secondary small" [href]="p.download(report)"><ui-icon name="download"/> CSV</a>@if (report.hasJson) {<a class="button secondary small" [href]="p.jsonDownload(report)"><ui-icon name="download"/> JSON</a>}</div>}</div>}
+      @if (run.fileSha256) {<details class="file-metadata"><summary>File details</summary><p>Original file: {{run.filename}} ({{p.size(run.fileBytes || 0)}})</p><p class="mono">SHA-256: {{run.fileSha256}}</p>@if (run.sourceUri) {<p>Cloud Storage source: {{run.sourceUri}}</p>}</details>}
     </section>
   }
 `})
 class RunMonitor {
   p = inject(Portal); router = inject(Router);
+  now = signal(Date.now());
+  private clock?: ReturnType<typeof setInterval>;
+  ngOnInit() { this.clock = setInterval(() => this.now.set(Date.now()), 1000); }
+  ngOnDestroy() { if (this.clock) clearInterval(this.clock); }
+  currentStage(run: Run) { return run.stages.find(stage => stage.status === 'RUNNING'); }
+  private currentProgress(run: Run) { return run.progress?.stage === this.currentStage(run)?.id ? run.progress : undefined; }
+  /** Whether the running stage reports a record count; the stage list shows it under that stage. */
+  hasRecordProgress(run: Run) { return this.currentProgress(run)?.processed !== undefined; }
+  elapsed(started: string) {
+    const seconds = Math.max(0, Math.floor((this.now() - Date.parse(started)) / 1000));
+    if (!Number.isFinite(seconds)) return 'Not available';
+    return seconds < 60 ? seconds + 's' : Math.floor(seconds / 60) + 'm ' + seconds % 60 + 's';
+  }
+  private age(run: Run, at?: string) {
+    if (!at) return null;
+    const checked = Date.parse(run.live?.checkedAt || '');
+    const seconds = Number.isFinite(checked) && run.live?.receivedAt !== undefined
+      ? (checked - Date.parse(at) + this.now() - run.live.receivedAt) / 1000 : (this.now() - Date.parse(at)) / 1000;
+    return Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : null;
+  }
+  progressAge(run: Run) {
+    const seconds = this.age(run, run.lastProgressAt);
+    return seconds === null ? 'Waiting for first update' : seconds < 2 ? 'Just now' : seconds < 60 ? seconds + 's ago' : Math.floor(seconds / 60) + 'm ' + seconds % 60 + 's ago';
+  }
+  recordProgress(run: Run) {
+    const progress = this.currentProgress(run);
+    if (progress?.processed === undefined) return 'Not reported by this step';
+    return progress.processed.toLocaleString('en-US') + (progress.total === undefined ? '' : ' of ' + progress.total.toLocaleString('en-US'));
+  }
+  progressPercent(run: Run) {
+    const progress = this.currentProgress(run);
+    return progress?.processed !== undefined && progress.total !== undefined && progress.total > 0
+      ? {value: Math.min(100, Math.floor(progress.processed / progress.total * 100))} : null;
+  }
+  liveStatus(run: Run) {
+    if (!this.p.online()) return {title: 'Connection interrupted', message: 'The pipeline may still be running. Reconnect to get its latest status.', delayed: true};
+    if (run.live?.receivedAt !== undefined && this.now() - run.live.receivedAt > 15000)
+      return {title: 'Status update delayed', message: 'A recent worker check is unavailable. The pipeline may still be running.', delayed: true};
+    if (run.live?.workerState === 'QUEUED') return {title: 'Preparing to start', message: 'Waiting for the pipeline worker to start this execution.', delayed: false};
+    if (run.live?.workerState === 'FINALIZING') return {title: 'Finalizing status', message: 'The worker has exited. Waiting for its final execution result.', delayed: false};
+    if (run.live?.workerState !== 'RUNNING') return {title: 'Checking worker status', message: 'Waiting for a verified worker status. A quiet period does not mean the run has failed.', delayed: true};
+    if ((this.age(run, run.lastProgressAt) ?? 31) > 30) return {title: 'Still running', message: 'The worker is running. This step has not reported new progress recently.', delayed: false};
+    return {title: 'Processing', message: 'The worker is running. Progress will update as each step reports it.', delayed: false, normal: true};
+  }
   logsOpenFor = signal<string | null>(null);
   busy = signal<'' | 'resume' | 'restart'>('');
   failureMessage(run: Run): string {
     // Preserve the raw failure in run state and execution logs for troubleshooting.
     return (run.error || '').replace(/\s*\(\s*exit(?:\s+code)?\s*[:=]?\s*[+-]?\d+\s*\)/gi, '').trim();
+  }
+  /** A failed run without an execution error: its checks ran and found problems. */
+  findingsMessage(run: Run) {
+    return run.mode === 'load'
+      ? 'Loading finished, but some records were not loaded. Review the loading results below, correct the records at the source, then rerun.'
+      : 'The checks finished and found problems. Review the findings below or in QA Review, correct them, then rerun.';
   }
   memoryFailure(run: Run): {title: string; message: string} | null {
     if (run.status !== 'FAILED') return null;
@@ -504,7 +774,8 @@ class RunMonitor {
   actionHelp(run: Run) {
     if (!this.p.canRun(run.mode)) return 'Administrator access is required to rerun or resume a workflow that loads data.';
     if (this.p.active()) return 'Another run is in progress. Wait for it to finish, then rerun or resume this one.';
-    if (!run.resume?.available) return run.resume?.reason || '';
+    // Resume is offered only where a checkpoint exists; otherwise the run starts again.
+    if (!run.resume?.available) return 'Rerun from start begins a new run of the same source and scope from the first stage.';
     return 'Resume continues this run at ' + run.resume.label + ' and keeps its SOT validation'
       + (run.resume.stage === 'push' ? '; records already in the database are skipped.' : '.') + ' Rerun from start begins a new run with JSON file validation.';
   }
@@ -520,6 +791,31 @@ class RunMonitor {
     finally { this.busy.set(''); }
   }
   toggleLogs(id: string) { this.logsOpenFor.update(current => current === id ? null : id); }
+  sending = signal(false);
+  sotWarnings(run: Run) { return run.stages.some(stage => stage.id === 'sot' && stage.status === 'WARNING'); }
+  sentTitle(sent: SentFile) {
+    return sent.uri.includes('/Final_Dataset/') ? 'In Final_Dataset, loaded to the database'
+      : sent.status === 'LOADED' ? 'In Pending, loaded to the database' : 'In Pending, ready to push to the database';
+  }
+  /** Who sent the file and what happened to it since: notified admins, or loaded by this run or a later one, and what QA accepted. */
+  sentNote(run: Run, sent: SentFile) {
+    const date = (value?: string) => value ? new Date(value).toLocaleString('en-US', {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'}) : '';
+    const parts = ['Sent by ' + this.p.userLabel(sent.sentBy) + ' on ' + date(sent.sentAt) + '.'];
+    if (sent.uri.includes('/Final_Dataset/')) parts.push('This run loaded every record' + (sent.sotRunId ? ' of the file that passed SOT in ' + sent.sotRunId : '') + '.');
+    else if (sent.status !== 'LOADED') parts.push('The admins were notified.');
+    else if (sent.loadedRunId === run.id) parts.push('This run loaded every record, so the admins were not asked to push it.');
+    else parts.push('Loaded by ' + (sent.loadedRunId ?? 'a later run') + (sent.loadedAt ? ' on ' + date(sent.loadedAt) : '') + '.');
+    if (sent.acceptedFindings?.groups) parts.push('The ' + sent.acceptedFindings.groups + ' SOT finding ' + (sent.acceptedFindings.groups === 1 ? 'group QA accepted goes' : 'groups QA accepted go') + ' with it.');
+    return parts.join(' ');
+  }
+  /** Sends the run's file to the folder the server offered: Pending (the admins are notified) or Final_Dataset. */
+  async send(run: Run, target: 'Pending' | 'Final_Dataset') {
+    if (this.sending()) return;
+    this.sending.set(true);
+    try { this.p.selected.set(await this.p.api<Run>('/runs/' + encodeURIComponent(run.id) + (target === 'Final_Dataset' ? '/final-dataset' : '/pending'), {method: 'POST'})); void this.p.refresh(); }
+    catch (e) { this.p.notify(e); }
+    finally { this.sending.set(false); }
+  }
   descriptions: Record<string, string> = {validation: 'Select records', sot: 'Validate SOT rules', push: 'Push selected records to the database', connection: 'Connect to database', qa: 'Run checks', reports: 'Generate reports'};
   reports = computed(() => this.p.reports().filter(r => r.runId === this.p.selected()?.id));
 }
@@ -532,9 +828,10 @@ class RunMonitor {
     <div class="form-section-heading"><span>01</span><div><h3>Choose a workflow</h3></div></div>
     <div class="mode-grid" role="group" aria-label="Pipeline mode">@for (option of modes; track option.id) {<button type="button" class="mode-card" [class.selected]="mode === option.id" [attr.aria-pressed]="mode === option.id" (click)="chooseMode(option.id)"><span class="mode-icon"><ui-icon [name]="option.icon"/></span><span class="mode-title">{{option.title}}</span><span class="mode-choice" aria-hidden="true">@if (mode === option.id) {<ui-icon name="check"/>}</span></button>}</div>
     @if (mode !== 'database') {
-      <div class="source-heading"><div class="form-section-heading"><span>02</span><div><label class="field-label" for="source">Choose your source</label></div></div><div class="source-tabs"><button type="button" [class.current]="sourceMode === 'upload'" (click)="setSourceMode('upload')">Upload file</button><button type="button" [class.current]="sourceMode === 'existing'" (click)="setSourceMode('existing')">Existing files</button></div></div>
+      <div class="source-heading"><div class="form-section-heading"><span>02</span><div><label class="field-label" for="source">Choose your source</label></div></div>@if (p.isAdmin()) {<div class="source-tabs"><button type="button" [class.current]="sourceMode === 'upload'" (click)="setSourceMode('upload')">Upload file</button><button type="button" [class.current]="sourceMode === 'existing'" (click)="setSourceMode('existing')">Existing files</button></div>}</div>
       @if (sourceMode === 'upload') {<div class="dropzone" [class.dragging]="dragging" (dragover)="$event.preventDefault(); dragging = true" (dragleave)="dragging = false" (drop)="drop($event)"><input type="file" id="source" accept=".json,application/json" (change)="pick($event)" [attr.aria-label]="'Upload JSON file'"/><span class="upload-symbol"><ui-icon [name]="file() ? 'file' : 'upload'"/></span>@if (file(); as f) {<strong>{{f.name}}</strong><p>{{p.size(f.size)}} <span class="middot">·</span> Click to replace</p>} @else {<strong>Drop your JSON file here, or <span class="gold-text">browse files</span></strong><p>JSON · Max {{p.maxUploadMB() | number}} MB</p>}</div>}
-      @else {<div class="existing-source"><ui-icon name="folder"/><div><ui-select inputId="source" name="sourceId" aria-label="JSON source file" [(ngModel)]="sourceId" (ngModelChange)="resetPreview()" [options]="sourceOptions"/></div></div>}
+      @else {<div class="existing-source-folders" role="radiogroup" aria-label="Cloud Storage folder">@for (folder of folders; track folder.id) {<label class="folder-option" [class.current]="sourceFolder === folder.id"><input type="radio" name="sourceFolder" [value]="folder.id" [checked]="sourceFolder === folder.id" (change)="setSourceFolder(folder.id)"/><span>{{folder.label}}</span>@if (folder.id === 'pending' && readyCount()) {<span class="folder-count" [title]="readyCount() + ' ready to push'">{{readyCount()}}</span>}</label>}</div>
+        <div class="existing-source"><ui-icon name="folder"/><div><ui-select inputId="source" name="sourceId" aria-label="JSON source file" [(ngModel)]="sourceId" (ngModelChange)="resetPreview()" [options]="sourceOptions"/><p class="existing-source-path" role="status">{{sourceNote()}}</p>@if (selectedSource(); as chosen) {@if (sentFileNote(chosen); as note) {<p class="existing-source-meta" [class.loaded]="chosen.sent?.status === 'LOADED'">{{note}}</p>}}</div></div>}
     }
     <div class="form-section-heading scope-heading"><span>{{mode === 'database' ? '02' : '03'}}</span><div><h3>Define the listing scope</h3></div></div>
     <div class="configuration-grid"><div><label for="asset">Asset type</label><ui-select inputId="asset" name="asset" aria-label="Asset type" [ngModel]="asset" (ngModelChange)="changeAsset($event)" [options]="assetOptions"/></div><div><label for="sampling">{{writesDatabase() ? 'Listings to push' : 'Listings to check'}}</label><ui-select inputId="sampling" name="sampling" aria-label="Listing selection" [ngModel]="sampling" (ngModelChange)="selectionModeChanged($event)" [options]="samplingOptions"/></div>@if (sampling === 'limit') {<div><label for="limit">{{writesDatabase() ? 'Number of listings to push' : 'Number of listings to check'}}</label><input id="limit" name="limit" type="number" [(ngModel)]="limit" min="1" max="1000000" required/></div>} @else {<div class="environment-field"><label>Environment</label><span><ui-icon name="database"/> {{mode === 'input' ? 'Local JSON' : 'Configured PostgreSQL'}}</span></div>}</div>
@@ -553,19 +850,66 @@ class RunMonitor {
       </section>
     }
 
-    </fieldset>@if (error()) {<div class="inline-error" role="alert"><ui-icon name="warning"/>{{error()}}</div>}
+    </fieldset>
+    @if (uploadProgress(); as transfer) {
+      <section class="json-upload-progress" [class.complete]="transfer.complete" aria-label="JSON upload progress">
+        <span class="json-upload-icon" aria-hidden="true">@if (transfer.complete) {<span class="spinner"></span>} @else {<ui-icon name="upload"/>}</span>
+        <div class="json-upload-body">
+        <div class="json-upload-heading"><strong role="status">{{transfer.complete ? uploadKind() === 'preview' ? 'Reading JSON and preparing listing preview…' : 'Preparing execution…' : 'Uploading JSON file…'}}</strong>@if (uploadPercent(transfer); as percentage) {<span>{{percentage.value}}%</span>}</div>
+        <div class="json-upload-details"><p>{{p.size(transfer.loaded)}}@if (transfer.total !== undefined) { of {{p.size(transfer.total)}}} sent</p></div>
+        @if (uploadPercent(transfer); as percentage) {<div class="json-upload-track" role="progressbar" aria-label="JSON upload" aria-valuemin="0" aria-valuemax="100" [attr.aria-valuenow]="percentage.value"><span [style.width.%]="percentage.value"></span></div>}
+        <small>{{transfer.complete ? 'Upload complete. Waiting for the server response.' : 'Keep this page open until the upload finishes.'}}</small>
+        </div>
+      </section>
+    }
+    @if (error()) {<div class="inline-error" role="alert"><ui-icon name="warning"/>{{error()}}</div>}
     <div class="form-actions"><button type="submit" class="button primary" [disabled]="busy() || previewBusy() || !!p.active() || !p.online() || !p.engine() || (sampling === 'selected' && !selectedRows().length)"><ui-icon name="play"/>{{actionLabel()}}</button></div></form>
   </section>
-  <aside class="pipeline-summary" aria-label="Execution plan"><div class="summary-heading"><span class="summary-icon"><ui-icon name="layers"/></span><div><h2>Execution plan</h2></div></div><dl class="execution-plan-values"><div><dt>Workflow</dt><dd>{{workflowTitle()}}</dd></div><div><dt>Asset class</dt><dd>{{p.asset(asset)}}</dd></div><div class="summary-source"><dt>Source</dt><dd [title]="summarySource()">{{summarySource()}}</dd></div><div><dt>Listing scope</dt><dd>{{selectionLabel()}}</dd></div><div><dt>Database access</dt><dd>{{mode === 'input' ? 'Local checks only' : writesDatabase() ? 'Read & write' : 'Read only'}}</dd></div></dl><div class="summary-stages"><h3>Workflow stages</h3><ol>@for (step of workflowSteps(); track $index) {<li><span>{{$index + 1}}</span><div>{{step}}</div></li>}</ol></div></aside>
+  <aside class="pipeline-summary" aria-label="Execution plan"><div class="summary-heading"><span class="summary-icon"><ui-icon name="layers"/></span><div><h2>Execution plan</h2></div></div><dl class="execution-plan-values"><div><dt>Workflow</dt><dd>{{workflowTitle()}}</dd></div><div><dt>Asset class</dt><dd>{{p.asset(asset)}}</dd></div><div class="summary-source"><dt>Source</dt><dd [title]="summarySource()">{{summarySource()}}</dd></div><div><dt>Listing scope</dt><dd>{{selectionLabel()}}</dd></div><div><dt>Database access</dt><dd>{{mode === 'input' ? 'Local checks only' : writesDatabase() ? 'Read & write' : 'Read only'}}</dd></div>@if (usesDatabase()) {<div><dt>Database</dt><dd>{{databaseLabel()}}</dd></div>}</dl><div class="summary-stages"><h3>Workflow stages</h3><ol>@for (step of workflowSteps(); track $index) {<li><span>{{$index + 1}}</span><div>{{step}}</div></li>}</ol></div></aside>
   </div>
 `})
 class RunPage {
   get assetOptions() { return this.assets.map(value => ({value, label: this.p.asset(value)})); }
-  get sourceOptions() { return [{value: '', label: this.sourcesLoading() ? 'Loading files…' : 'Choose a JSON file'}, ...this.sources().map(source => ({value: source.id, label: source.name + ' (' + this.p.size(source.bytes) + ')'}))]; }
+  get sourceOptions() {
+    const empty = this.sourceFolder === 'pending' ? 'No files in the Pending folders' : 'No files in the Final_Dataset folders';
+    const prompt = this.sourcesLoading() ? 'Loading files…' : this.sources().length ? 'Choose a JSON file' : empty;
+    // A file the portal sent reads "name (size) · the run that sent it", the way the admins' bell shows it, and in Pending whether it is loaded.
+    return [{value: '', label: prompt}, ...this.sources().map(source => ({value: source.id, label: this.p.asset(source.asset) + ' · ' + this.sourceName(source) + ' (' + this.p.size(source.bytes) + ')'
+      + (source.sent ? ' · ' + source.sent.runId + (this.sourceFolder !== 'pending' ? '' : source.sent.status === 'LOADED' ? ' · Loaded' : ' · Ready') : '')}))];
+  }
+  selectedSource() { return this.sources().find(source => source.id === this.sourceId); }
+  sourceName(source: Source) { return source.sent ? pendingDisplayName({name: source.name, runId: source.sent.runId}) : source.name; }
+  /** Existing files come from one of two folders of each asset type: the final datasets, or files that passed SOT and wait to be loaded. */
+  folders: {id: 'final' | 'pending'; label: string}[] = [{id: 'final', label: 'Final_Dataset'}, {id: 'pending', label: 'Pending'}];
+  sourceFolder: 'final' | 'pending' = 'final';
+  readyCount() { return this.p.pendingNotices?.()?.items.length || 0; }
+  sourceNote() {
+    if (this.busy() && !this.listingPage()) return 'Copying the file from Cloud Storage. Large files can take a minute.';
+    return this.selectedSource()?.uri || (this.sourceFolder === 'pending' ? 'Files that passed SOT validation, waiting in the Pending folder of each asset type in Cloud Storage.'
+      : 'JSON files from the Final_Dataset folder of each asset type in Cloud Storage.');
+  }
+  /** What the portal knows about a file it sent: the run that checked its SOT, who sent it, and for Pending whether it is loaded. */
+  sentFileNote(source: Source) {
+    const sent = source.sent;
+    if (!sent) return source.uri.includes('/Pending/') ? 'Not sent from the portal, so no SOT result is recorded for it.' : '';
+    const sot = 'SOT ' + (sent.sotStatus === 'WARNING' ? 'passed with warnings' : 'passed') + ' in ' + (sent.sotRunId || sent.runId);
+    if (source.uri.includes('/Final_Dataset/')) return 'Loaded in ' + sent.runId + ' and sent by ' + this.p.userLabel(sent.sentBy) + '. ' + sot + '.';
+    const verified = sot + ', sent by ' + this.p.userLabel(sent.sentBy) + '.';
+    return sent.status === 'LOADED' ? 'Loaded in ' + sent.loadedRunId + ' by ' + this.p.userLabel(sent.loadedBy) + '. ' + verified : 'Ready to push to the database. ' + verified;
+  }
   get samplingOptions() { return [{value: 'all', label: 'All matching listings'}, {value: 'limit', label: 'Specify number of listings'}, this.mode === 'database' ? {value: 'balanced', label: '50 per asset, balanced by auction house'} : {value: 'selected', label: 'Choose individual listings'}]; }
-  p = inject(Portal); router = inject(Router); assets = ASSETS; mode = this.p.isAdmin() ? 'check' : 'input'; asset = 'all'; sourceMode = 'upload'; sourceId = ''; sampling = 'all'; limit = 50; dragging = false;
+  p = inject(Portal); router = inject(Router); route = inject(ActivatedRoute); assets = ASSETS; mode = this.p.isAdmin() ? 'check' : 'input'; asset = 'all'; sourceMode = 'upload'; sourceId = ''; sampling = 'all'; limit = 50; dragging = false;
   sources = signal<Source[]>([]); sourcesLoading = signal(false); file = signal<File | null>(null); busy = signal(false); error = signal('');
   listingPage = signal<ListingPage | null>(null); previewBusy = signal(false); selectedRows = signal<number[]>([]); listingSearch = '';
+  uploadProgress = signal<UploadProgress | null>(null); uploadKind = signal<'run' | 'preview'>('run');
+  private uploadGeneration = 0;
+  uploadPercent(progress: UploadProgress) { return progress.complete ? {value: 100} : progress.total !== undefined && progress.total > 0 ? {value: Math.min(100, Math.floor(progress.loaded / progress.total * 100))} : null; }
+  private beginUpload(kind: 'run' | 'preview') {
+    const generation = ++this.uploadGeneration;
+    this.uploadKind.set(kind); this.uploadProgress.set({loaded: 0, complete: false});
+    return (progress: UploadProgress) => { if (generation === this.uploadGeneration) this.uploadProgress.set(progress); };
+  }
+  private endUpload() { this.uploadGeneration++; this.uploadProgress.set(null); }
   private previewRequest = 0;
   private allModes = [
     {id: 'check', icon: 'shield', title: 'Full pipeline', text: 'Validate SOT, load selected listings, and run database QA.'},
@@ -575,12 +919,38 @@ class RunPage {
   ];
   get modes() { return this.allModes.filter(option => this.p.canRun(option.id)); }
   writesDatabase() { return this.mode === 'check' || this.mode === 'load'; }
+  /** Full pipeline, Database QA and Load only use the database; SOT & JSON QA never connects. */
+  usesDatabase() { return this.mode !== 'input'; }
+  databaseLabel() {
+    const status = this.p.databaseStatus();
+    return status?.reachable ? status.database || 'Configured database' : status?.reachable === false ? 'Not reachable' : this.p.databaseChecking() ? 'Checking…' : 'Not checked yet';
+  }
+  ngOnInit() { this.showDatabaseStatus(); if (this.usesDatabase()) void this.p.checkDatabase(); }
+  /** Set when the bell's "Push to database" opened this page: the chosen file also sets the asset type once it is listed. */
+  private linkedSource = '';
+  constructor() {
+    this.route.queryParamMap.subscribe(params => {
+      const file = params.get('file') || '';
+      if (params.get('source') !== 'pending' || !file || !this.p.isAdmin()) return;
+      if (!this.writesDatabase()) this.chooseMode('check');
+      this.resetPreview(); this.error.set('');
+      this.sourceMode = 'existing'; this.sourceFolder = 'pending'; this.sourceIds = {}; this.sourceId = file; this.linkedSource = file;
+      void this.loadSources();
+    });
+  }
+  /** The top bar shows the database pill only while a database mode is selected here. */
+  private showDatabaseStatus() { this.p.databaseInUse.set(this.usesDatabase()); if (!this.usesDatabase()) this.p.databasePanelOpen.set(false); }
   workflowSteps() { return this.mode === 'check' ? ['Read JSON', 'SOT validation', 'Load to DB', 'Database QA', 'Reports'] : this.mode === 'input' ? ['Read JSON', 'SOT validation', 'JSON QA', 'Reports'] : this.mode === 'database' ? ['Connect', 'Discover listings', 'Database QA', 'Reports'] : ['Read JSON', 'Load to DB', 'Reports']; }
   workflowTitle() { return this.modes.find(option => option.id === this.mode)?.title || 'Full pipeline'; }
-  summarySource() { return this.mode === 'database' ? 'Configured database' : this.sourceMode === 'upload' ? this.file()?.name || 'Choose a JSON file' : this.sources().find(source => source.id === this.sourceId)?.name || 'Choose an existing file'; }
+  summarySource() { return this.mode === 'database' ? 'Configured database' : this.sourceMode === 'upload' ? this.file()?.name || 'Choose a JSON file' : (this.selectedSource() ? this.sourceName(this.selectedSource()!) : 'Choose an existing file'); }
   selectionLabel() { return this.sampling === 'selected' ? this.selectedRows().length + ' selected listings' : this.sampling === 'limit' ? 'Up to ' + this.limit + ' listings' : this.sampling === 'balanced' ? '50 per asset' : 'All matching listings'; }
   actionLabel() {
-    if (this.busy()) return 'Starting…';
+    if (this.busy()) {
+      const progress = this.uploadProgress();
+      if (progress?.complete) return 'Preparing execution…';
+      const percent = progress && this.uploadPercent(progress);
+      return progress ? 'Uploading' + (percent ? ' ' + percent.value + '%' : '…') : 'Starting…';
+    }
     if (this.p.active()) return 'Pipeline in progress';
     const action = this.mode === 'check' ? 'Run full pipeline' : this.mode === 'input' ? 'Run SOT & JSON QA' : this.mode === 'database' ? 'Run database QA' : 'Load listings';
     return action + (this.sampling === 'selected' ? ' · ' + this.selectedRows().length + ' selected' : this.sampling === 'limit' ? ' · up to ' + this.limit : '');
@@ -598,14 +968,23 @@ class RunPage {
     this.sources.set([]);
     this.sourcesLoading.set(false);
     if (mode !== 'database') void this.loadSources();
+    this.showDatabaseStatus();
+    if (this.usesDatabase()) void this.p.checkDatabase();
   }
   setSourceMode(mode: string) { this.resetPreview(); this.sourceMode = mode; this.error.set(''); if (mode === 'existing') void this.loadSources(); }
+  setSourceFolder(folder: 'final' | 'pending') {
+    if (folder === this.sourceFolder) return;
+    this.resetPreview(); this.error.set('');
+    this.sourceFolder = folder; this.sourceId = ''; this.sourceIds = {}; this.linkedSource = '';
+    this.sources.set([]); void this.loadSources();
+  }
   resetPreview() {
+    this.endUpload();
     const id = this.listingPage()?.previewId;
     this.previewRequest++; this.listingPage.set(null); this.previewBusy.set(false); this.selectedRows.set([]); this.listingSearch = '';
     if (id) void this.p.api('/listings/preview/' + id, {method: 'DELETE'}).catch(() => {});
   }
-  ngOnDestroy() { this.resetPreview(); }
+  ngOnDestroy() { this.resetPreview(); this.p.databaseInUse.set(false); this.p.databasePanelOpen.set(false); }
   changeAsset(asset: string) { this.asset = asset; this.selectedRows.set([]); if (this.listingPage()) void this.previewListings(1); }
   selectionModeChanged(mode: string) { this.sampling = mode; this.error.set(''); if (mode === 'selected' && !this.listingPage()) void this.previewListings(); }
   toggleRow(row: number) { this.selectedRows.update(rows => rows.includes(row) ? rows.filter(value => value !== row) : [...rows, row]); }
@@ -623,7 +1002,7 @@ class RunPage {
       if (!id) {
         const body = new FormData(); body.append('mode', this.mode);
         if (this.sourceMode === 'upload') body.append('file', this.file()!); else body.append('sourceId', this.sourceId);
-        staged = await this.p.api<ListingPage>('/listings/preview', {method: 'POST', body});
+        staged = await this.p.api<ListingPage>('/listings/preview', {method: 'POST', body}, body.has('file') ? this.beginUpload('preview') : undefined);
         id = staged.previewId;
       }
       const data = await this.p.api<ListingPage>('/listings/preview/' + id + '?asset=' + asset + '&search=' + encodeURIComponent(this.listingSearch) + '&page=' + page);
@@ -632,17 +1011,29 @@ class RunPage {
     } catch (e) {
       if (staged) void this.p.api('/listings/preview/' + staged.previewId, {method: 'DELETE'}).catch(() => {});
       if (request === this.previewRequest) this.error.set((e as Error).message);
-    } finally { if (request === this.previewRequest) this.previewBusy.set(false); }
+    } finally { if (request === this.previewRequest) { this.previewBusy.set(false); this.endUpload(); } }
   }
+  private sourceRequest = 0;
+  /** Only the latest listing counts: the mode or the folder may change while one is loading. */
   async loadSources() {
-    const mode = this.mode;
+    const request = ++this.sourceRequest;
     this.sourcesLoading.set(true);
-    try { const sources = await this.p.api<Source[]>('/sources?mode=' + mode); if (this.mode === mode) this.sources.set(sources); }
-    catch (e) { if (this.mode === mode) this.error.set((e as Error).message); }
-    finally { if (this.mode === mode) this.sourcesLoading.set(false); }
+    try {
+      const sources = await this.p.api<Source[]>('/sources?mode=' + this.mode + (this.sourceFolder === 'pending' ? '&folder=pending' : ''));
+      if (request !== this.sourceRequest) return;
+      this.sources.set(sources);
+      if (this.linkedSource) {
+        const linked = sources.find(source => source.id === this.linkedSource);
+        if (linked) this.asset = linked.asset;
+        else { this.sourceId = ''; this.error.set('That file is no longer in its Pending folder. Choose another file.'); }
+        this.linkedSource = '';
+      }
+    }
+    catch (e) { if (request === this.sourceRequest) this.error.set((e as Error).message); }
+    finally { if (request === this.sourceRequest) this.sourcesLoading.set(false); }
   }
   pick(event: Event) { const file = (event.target as HTMLInputElement).files?.[0]; if (file) this.validateFile(file); }
-  drop(event: DragEvent) { event.preventDefault(); this.dragging = false; if (this.busy() || this.p.active()) return; const file = event.dataTransfer?.files[0]; if (file) this.validateFile(file); }
+  drop(event: DragEvent) { event.preventDefault(); this.dragging = false; if (this.busy() || this.previewBusy() || this.p.active()) return; const file = event.dataTransfer?.files[0]; if (file) this.validateFile(file); }
   validateFile(file: File) { if (!file.name.toLowerCase().endsWith('.json')) { this.error.set('Choose a .json file.'); return; } if (file.size > this.p.maxUploadMB() * 1024 * 1024) { this.error.set('The file exceeds the ' + this.p.maxUploadMB().toLocaleString() + ' MB limit.'); return; } this.resetPreview(); this.file.set(file); this.error.set(''); if (this.sampling === 'selected') void this.previewListings(); }
   async submit() {
     this.error.set('');
@@ -661,12 +1052,18 @@ class RunPage {
     if (this.sampling === 'balanced') body.append('balanced', 'true');
     this.busy.set(true);
     try {
-      const run = await this.p.api<Run>('/runs', {method: 'POST', body});
+      // A database mode learns that the database is down before anything is uploaded.
+      if (this.usesDatabase()) {
+        const known = this.p.databaseStatus();
+        const database = known?.reachable && Date.now() - known.receivedAt < 30000 ? known : await this.p.checkDatabase();
+        if (database.reachable === false) { this.error.set('Database not reachable: ' + (database.message || 'it did not answer.') + ' Nothing was uploaded or started.'); return; }
+      }
+      const run = await this.p.api<Run>('/runs', {method: 'POST', body}, body.has('file') ? this.beginUpload('run') : undefined);
       this.p.selected.set(run); await this.p.refresh();
       await this.router.navigate(['/runs', run.id]);
     }
     catch (e) { this.error.set((e as Error).message); }
-    finally { this.busy.set(false); }
+    finally { this.busy.set(false); this.endUpload(); }
   }
 }
 
@@ -681,7 +1078,7 @@ class RunPage {
 class HistoryPage {
   get assetOptions() { return this.assets.map(value => ({value, label: this.p.asset(value)})); }
   dateOptions = [{value: 'all', label: 'All time'}, {value: '7', label: 'Last 7 days'}, {value: '30', label: 'Last 30 days'}];
-  statusOptions = [{value: 'all', label: 'All statuses'}, ...['PASSED', 'FAILED', 'WARNING', 'RUNNING', 'CANCELLED'].map(value => ({value, label: value[0] + value.slice(1).toLowerCase()}))];
+  statusOptions = [{value: 'all', label: 'All statuses'}, {value: 'PASSED', label: 'Passed'}, {value: 'WARNING', label: 'Warning'}, {value: 'FINDINGS', label: 'Completed with findings'}, {value: 'STOPPED', label: 'Stopped'}, {value: 'RUNNING', label: 'Running'}, {value: 'CANCELLED', label: 'Cancelled'}];
   p = inject(Portal); route = inject(ActivatedRoute); router = inject(Router); assets = ASSETS; Math = Math; query = signal(''); asset = signal('all'); status = signal('all'); days = signal('all'); page = signal(1); exactDate = signal('');
   constructor() { this.route.queryParamMap.subscribe(params => {
     const value = params.get('date') || '';
@@ -694,32 +1091,86 @@ class HistoryPage {
   displayDate() { return new Date(this.exactDate() + 'T00:00:00').toLocaleDateString('en-US', {month: 'short', day: 'numeric', year: 'numeric'}); }
   clearDate() { this.exactDate.set(''); this.page.set(1); void this.router.navigate([], {relativeTo: this.route, queryParams: {date: null}, queryParamsHandling: 'merge'}); }
   setDateRange(value: string) { this.days.set(value); if (this.exactDate()) this.clearDate(); }
-  filtered = computed(() => this.p.runs().filter(r => (r.filename + r.id).toLowerCase().includes(this.query().toLowerCase()) && (this.asset() === 'all' || r.asset === this.asset()) && (this.status() === 'all' || r.status === this.status()) && (this.days() === 'all' || Date.parse(r.startedAt) > Date.now() - Number(this.days()) * 86400000) && (!this.exactDate() || this.dateKey(new Date(r.startedAt)) === this.exactDate())));
+  filtered = computed(() => this.p.runs().filter(r => (r.filename + ' ' + r.id + ' ' + (r.startedBy || '')).toLowerCase().includes(this.query().toLowerCase()) && (this.asset() === 'all' || r.asset === this.asset()) && (this.status() === 'all' || runStatus(r) === this.status()) && (this.days() === 'all' || Date.parse(r.startedAt) > Date.now() - Number(this.days()) * 86400000) && (!this.exactDate() || this.dateKey(new Date(r.startedAt)) === this.exactDate())));
   totalPages = computed(() => Math.max(1, Math.ceil(this.filtered().length / 15))); safePage = computed(() => Math.min(this.page(), this.totalPages()));
   pageRows = computed(() => this.filtered().slice((this.safePage() - 1) * 15, this.safePage() * 15));
   reset() { this.query.set(''); this.asset.set('all'); this.status.set('all'); this.days.set('all'); this.page.set(1); if (this.exactDate()) this.clearDate(); }
 }
 
 @Component({standalone: true, imports: [CommonModule, FormsModule, UiSelect, RouterLink, Icon, Badge], template: `
-  <div class="page-heading"><h1>Report Library</h1></div>
-  <section class="panel"><div class="filter-bar"><div class="search-field"><ui-icon name="search"/><input aria-label="Search reports" placeholder="Search reports" [ngModel]="query()" (ngModelChange)="query.set($event)"/></div><ui-select aria-label="Filter report type" [ngModel]="type()" (ngModelChange)="type.set($event)" [options]="typeOptions"/><ui-select aria-label="Filter report origin" [ngModel]="origin()" (ngModelChange)="origin.set($event)" [options]="originOptions"/></div>
+  <div class="page-heading"><div><h1>Report Library</h1><p>Database QA results. All run reports are available in <a routerLink="/history">Execution History</a>.</p></div></div>
+  <section class="panel"><div class="filter-bar"><div class="search-field"><ui-icon name="search"/><input aria-label="Search reports" placeholder="Search Database QA results" [ngModel]="query()" (ngModelChange)="query.set($event)"/></div></div>
     <div class="filter-bar secondary-filters"><ui-select aria-label="Filter report result" [ngModel]="status()" (ngModelChange)="status.set($event)" [options]="statusOptions"/><ui-select aria-label="Filter report asset" [ngModel]="asset()" (ngModelChange)="asset.set($event)" [options]="assetOptions"/><ui-select aria-label="Filter report date" [ngModel]="days()" (ngModelChange)="days.set($event)" [options]="dateOptions"/><span>{{filtered().length}} reports found</span><button class="text-link" (click)="reset()">Reset filters</button></div>
-    <div class="table-scroll"><table class="report-table"><thead><tr><th>Report file</th><th>Source / Run</th><th>Type</th><th>Result</th><th>Created</th><th>Actions</th></tr></thead><tbody>@for (report of pageRows(); track report.id) {<tr><td><div class="file-link"><span class="file-symbol csv">CSV</span><span><strong [title]="report.name">{{report.name}}</strong><small>{{p.size(report.bytes)}}</small></span></div></td><td><span class="report-source" [title]="report.source">{{report.source}}</span>@if (report.runId) {<a class="run-link" [routerLink]="['/runs', report.runId]">{{report.runId}}</a>} @else {<small class="subtext">From engine reports/</small>}</td><td><span class="type-label">{{p.reportType(report)}}</span></td><td><status-badge [status]="report.status"/></td><td>{{report.createdAt | date:'MMM d, y'}}</td><td><div class="inline"><button class="icon-button" (click)="p.showPreview(report)" [disabled]="p.previewLoading()" [attr.aria-label]="'Preview ' + report.name"><ui-icon name="eye"/></button><a class="icon-button" [href]="p.download(report)" [attr.aria-label]="'Download CSV ' + report.name"><ui-icon name="download"/></a>@if (report.hasJson) {<a class="button secondary small" [href]="p.jsonDownload(report)" [attr.aria-label]="'Download JSON ' + report.name">JSON</a>}</div></td></tr>}</tbody></table></div>
-    @if (!filtered().length) {<div class="empty"><span class="empty-icon"><ui-icon name="folder"/></span><h3>No reports found</h3><button class="button secondary" (click)="reset()">Reset filters</button></div>}
+    <div class="table-scroll"><table class="report-table"><thead><tr><th>Report file</th><th>User</th><th>Source / Run</th><th>Type</th><th>Result</th><th>Created</th><th>Actions</th></tr></thead><tbody>@for (report of pageRows(); track report.id) {<tr><td><div class="file-link"><span class="file-symbol csv">CSV</span><span><strong [title]="report.name">{{report.name}}</strong><small>{{p.size(report.bytes)}}</small></span></div></td><td class="report-user">{{p.userLabel(report.startedBy)}}</td><td><span class="report-source" [title]="report.source">{{report.source}}</span>@if (report.runId) {<a class="run-link" [routerLink]="['/runs', report.runId]">{{report.runId}}</a>} @else {<small class="subtext">From engine reports/</small>}</td><td><span class="type-label">{{p.reportType(report)}}</span></td><td><status-badge [status]="report.status"/></td><td>{{report.createdAt | date:'MMM d, y'}}</td><td><div class="inline"><button class="icon-button" (click)="p.showPreview(report)" [disabled]="p.previewLoading()" [attr.aria-label]="'Preview ' + report.name"><ui-icon name="eye"/></button><a class="icon-button" [href]="p.download(report)" [attr.aria-label]="'Download CSV ' + report.name"><ui-icon name="download"/></a>@if (report.hasJson) {<a class="button secondary small" [href]="p.jsonDownload(report)" [attr.aria-label]="'Download JSON ' + report.name">JSON</a>}</div></td></tr>}</tbody></table></div>
+    @if (!filtered().length) {<div class="empty"><span class="empty-icon"><ui-icon name="folder"/></span><h3>{{p.databaseQaReports().length ? 'No matching Database QA results' : 'No Database QA results yet'}}</h3><p>Find other report types in <a routerLink="/history">Execution History</a>.</p><button class="button secondary" (click)="reset()">Reset filters</button></div>}
     <div class="pagination"><span>Showing {{filtered().length ? (safePage() - 1) * 15 + 1 : 0}}–{{Math.min(safePage() * 15, filtered().length)}} of {{filtered().length}}</span><div><button class="button secondary small" [disabled]="safePage() <= 1" (click)="page.set(safePage() - 1)">Previous</button><span>{{safePage()}} / {{totalPages()}}</span><button class="button secondary small" [disabled]="safePage() >= totalPages()" (click)="page.set(safePage() + 1)">Next</button></div></div>
   </section>
 `})
 class ReportsPage {
   get assetOptions() { return this.assets.map(value => ({value, label: this.p.asset(value)})); }
   dateOptions = [{value: 'all', label: 'All time'}, {value: '7', label: 'Last 7 days'}, {value: '30', label: 'Last 30 days'}];
-  typeOptions = [{value: 'all', label: 'All report types'}, {value: 'QA JSON report', label: 'SOT findings'}, ...['Database QA results', 'JSON QA results', 'Execution failure', 'Loading results', 'Detailed findings', 'Run summary'].map(value => ({value, label: value}))];
-  originOptions = [{value: 'all', label: 'All sources'}, {value: 'portal', label: 'Portal runs'}, {value: 'legacy', label: 'Existing engine reports'}];
-  statusOptions = [{value: 'all', label: 'All results'}, ...['PASSED', 'FAILED', 'WARNING', 'ARCHIVED'].map(value => ({value, label: value[0] + value.slice(1).toLowerCase()}))];
-  p = inject(Portal); assets = ASSETS; Math = Math; query = signal(''); type = signal('all'); origin = signal('all'); status = signal('all'); asset = signal('all'); days = signal('all'); page = signal(1);
-  filtered = computed(() => this.p.reports().filter(r => (r.name + r.source + r.runId).toLowerCase().includes(this.query().toLowerCase()) && (this.type() === 'all' || r.type === this.type()) && (this.origin() === 'all' || r.legacy === (this.origin() === 'legacy')) && (this.status() === 'all' || r.status === this.status()) && (this.asset() === 'all' || r.asset === this.asset()) && (this.days() === 'all' || Date.parse(r.createdAt) > Date.now() - Number(this.days()) * 86400000)));
+  statusOptions = [{value: 'all', label: 'All results'}, ...['PASSED', 'FAILED', 'WARNING'].map(value => ({value, label: value[0] + value.slice(1).toLowerCase()}))];
+  p = inject(Portal); assets = ASSETS; Math = Math; query = signal(''); status = signal('all'); asset = signal('all'); days = signal('all'); page = signal(1);
+  filtered = computed(() => this.p.databaseQaReports().filter(r => (r.name + ' ' + r.source + ' ' + r.runId + ' ' + (r.startedBy || '')).toLowerCase().includes(this.query().toLowerCase()) && (this.status() === 'all' || r.status === this.status()) && (this.asset() === 'all' || r.asset === this.asset()) && (this.days() === 'all' || Date.parse(r.createdAt) > Date.now() - Number(this.days()) * 86400000)));
   totalPages = computed(() => Math.max(1, Math.ceil(this.filtered().length / 15))); safePage = computed(() => Math.min(this.page(), this.totalPages()));
   pageRows = computed(() => this.filtered().slice((this.safePage() - 1) * 15, this.safePage() * 15));
-  reset() { this.query.set(''); this.type.set('all'); this.origin.set('all'); this.status.set('all'); this.asset.set('all'); this.days.set('all'); this.page.set(1); }
+  reset() { this.query.set(''); this.status.set('all'); this.asset.set('all'); this.days.set('all'); this.page.set(1); }
+}
+
+@Component({standalone: true, imports: [CommonModule, FormsModule, UiSelect, Icon, RouterLink], templateUrl: './activity-log.html'})
+class ActivityPage {
+  p = inject(Portal); Math = Math;
+  data = signal<ActivityData | null>(null); loading = signal(false); error = signal('');
+  user = ''; action = ''; runId = ''; from = ''; to = '';
+  private requestNumber = 0; private searchTimer?: ReturnType<typeof setTimeout>;
+  actionOptions = computed(() => [{value: '', label: 'All actions'}, ...(this.data()?.actions || [])]);
+  actionLabels = computed(() => Object.fromEntries((this.data()?.actions || []).map(option => [option.value, option.label])));
+  constructor() { void this.load(); }
+  ngOnDestroy() { clearTimeout(this.searchTimer); this.requestNumber++; }
+  queueLoad() { clearTimeout(this.searchTimer); this.searchTimer = setTimeout(() => { void this.load(); }, 300); }
+  private day(value: string) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error('Choose valid dates.');
+    const [year, month, day] = value.split('-').map(Number); const result = new Date(year, month - 1, day);
+    if (result.getFullYear() !== year || result.getMonth() !== month - 1 || result.getDate() !== day) throw new Error('Choose valid dates.');
+    return result;
+  }
+  async load(page = 1) {
+    clearTimeout(this.searchTimer);
+    const request = ++this.requestNumber;
+    if (!this.p.isAdmin()) { this.data.set(null); this.loading.set(false); return; }
+    this.error.set(''); this.loading.set(true);
+    try {
+      const params = new URLSearchParams({page: String(page), pageSize: '25'});
+      if (this.user.trim()) params.set('user', this.user.trim());
+      if (this.action) params.set('action', this.action);
+      if (this.runId.trim()) params.set('runId', this.runId.trim());
+      const start = this.from ? this.day(this.from) : null, end = this.to ? this.day(this.to) : null;
+      if (start && end && start > end) throw new Error('The end date must be on or after the start date.');
+      if (start) params.set('from', start.toISOString());
+      if (end) { end.setDate(end.getDate() + 1); params.set('to', end.toISOString()); }
+      const result = await this.p.api<ActivityData>('/activity?' + params.toString());
+      if (request !== this.requestNumber || !this.p.isAdmin()) return;
+      if (page > result.pages) { await this.load(result.pages); return; }
+      this.data.set(result);
+    } catch (e) { if (request === this.requestNumber) { this.data.set(null); this.error.set((e as Error).message); } }
+    finally { if (request === this.requestNumber) this.loading.set(false); }
+  }
+  reset() { this.user = ''; this.action = ''; this.runId = ''; this.from = ''; this.to = ''; void this.load(); }
+  outcome(event: ActivityEvent) { return event.outcome === 'SUCCEEDED' ? 'Succeeded' : event.outcome === 'DENIED' ? 'Denied' : 'Failed'; }
+  details(event: ActivityEvent) {
+    const d = event.details, parts: string[] = [];
+    if (d.column) parts.push('Column: ' + d.column);
+    if (d.stage) parts.push('Resumed from ' + ({push: 'database loading', qa: 'QA'}[String(d.stage)] || d.stage));
+    if (d.parentRunId) parts.push('Previous run: ' + d.parentRunId);
+    if (d.revision !== undefined) parts.push('Correction revision ' + d.revision);
+    if (d.savedFields !== undefined) parts.push(d.savedFields + ' field corrections');
+    if (d.role) parts.push('Role: ' + (d.previousRole ? d.previousRole + ' → ' : '') + d.role);
+    if (d.enabled !== undefined) parts.push('Access: ' + (d.previousEnabled !== undefined ? (d.previousEnabled ? 'Enabled' : 'Disabled') + ' → ' : '') + (d.enabled ? 'Enabled' : 'Disabled'));
+    if (d.mode) parts.push(this.p.mode(String(d.mode)));
+    if (d.limit !== undefined) parts.push('Listing limit: ' + d.limit);
+    if (event.outcome !== 'SUCCEEDED') parts.push('HTTP ' + event.status);
+    return parts.join(' · ') || '?';
+  }
 }
 
 @Component({standalone: true, imports: [CommonModule, Icon, RunMonitor, RouterLink], template: `
@@ -907,7 +1358,7 @@ class NativeReportView {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.requestTimeoutMs);
     try { return await this.p.api<T>(url, {signal: controller.signal}); }
-    catch (e) { if (controller.signal.aborted) throw new Error('The report request timed out. Please retry.'); throw e; }
+    catch (e) { if (controller.signal.aborted) { const reference = (e as Error & {referenceId?: string}).referenceId; throw new Error('Request timed out. The report took too long to load. Try again.' + (reference ? ' Reference: ' + reference + '.' : '')); } throw e; }
     finally { clearTimeout(timeout); }
   }
   toggleIds(event: Event, row: number) {
@@ -946,18 +1397,57 @@ class NativeReportView {
   }
 }
 
-@Component({selector: 'app-root', standalone: true, imports: [CommonModule, RouterLink, RouterLinkActive, RouterOutlet, Icon, Badge, NativeReportView, LoginPage], host: {'(document:keydown.escape)': 'closeOverlay()'}, template: `
+@Component({selector: 'app-root', standalone: true, imports: [CommonModule, RouterLink, RouterLinkActive, RouterOutlet, Icon, Badge, NativeReportView, LoginPage], host: {'(document:keydown.escape)': 'closeOverlay()', '(document:click)': 'closePopovers($event)'}, template: `
   @if (!p.authReady()) {<div class="auth-loading"><span class="spinner"></span></div>} @else if (!p.user()) {<login-page/>} @else {
   <a class="skip-link" href="#main-content">Skip to content</a><div class="app-shell">
   <aside class="sidebar" [class.mobile-open]="menuOpen()">
     <a class="brand" routerLink="/" aria-label="Barkr dashboard"><img class="brand-mark" src="barkr-mark.svg" alt="" aria-hidden="true"/><span>BARKR</span><span class="brand-product">QA</span></a>
     <div class="sidebar-workspace"><span class="workspace-emblem"><ui-icon name="layers"/></span><div><small>WORKSPACE</small><strong>Data operations</strong></div></div>
-    <nav aria-label="Main navigation">@for (group of navGroups; track group) {<div class="nav-section"><div class="nav-label">{{group}}</div>@for (item of navFor(group); track item.path) {<a [routerLink]="item.path" [queryParams]="item.path === '/qa-review' ? reviewParams() : null" routerLinkActive="active" [routerLinkActiveOptions]="{exact: item.path === '/'}" (click)="menuOpen.set(false)"><ui-icon [name]="item.icon"/><span>{{item.name}}</span>@if (item.path === '/reports' && p.reports().length) {<span class="nav-count">{{p.reports().length}}</span>}@if (item.path === '/run' && p.active()) {<span class="tiny-dot green"></span>}</a>}</div>}</nav>
-    <div class="sidebar-user"><span class="user-avatar" aria-hidden="true">{{p.user()?.username?.slice(0, 2)?.toUpperCase()}}</span><span class="signed-in-user"><strong>{{p.user()?.username}}</strong><small>{{p.isAdmin() ? 'Admin' : 'QA'}}</small></span><button class="icon-button" aria-label="Sign out" title="Sign out" (click)="p.signOut()"><ui-icon name="logout"/></button></div>
+    <nav aria-label="Main navigation">@for (group of navGroups; track group) {<div class="nav-section"><div class="nav-label">{{group}}</div>@for (item of navFor(group); track item.path) {<a [routerLink]="item.path" [queryParams]="item.path === '/qa-review' ? reviewParams() : null" routerLinkActive="active" [routerLinkActiveOptions]="{exact: item.path === '/'}" (click)="menuOpen.set(false)"><ui-icon [name]="item.icon"/><span>{{item.name}}</span>@if (item.path === '/reports' && p.databaseQaReports().length) {<span class="nav-count">{{p.databaseQaReports().length}}</span>}@if (item.path === '/run' && p.active()) {<span class="tiny-dot green"></span>}</a>}</div>}</nav>
+    <div class="sidebar-user"><span class="user-avatar" aria-hidden="true">{{p.user()?.username?.slice(0, 2)?.toUpperCase()}}</span><span class="signed-in-user"><strong>{{p.user()?.username}}</strong><small>{{p.isAdmin() ? 'Admin' : 'QA'}}</small></span><button class="icon-button" aria-label="Sign out" title="Sign out" (click)="closeOverlay(); p.signOut()"><ui-icon name="logout"/></button></div>
   </aside>
     @if (menuOpen()) {<button class="sidebar-scrim" aria-label="Close navigation" (click)="menuOpen.set(false)"></button>}
-    <div class="main-shell"><header class="topbar"><div class="breadcrumb"><button class="icon-button mobile-menu" aria-label="Open navigation" (click)="menuOpen.set(!menuOpen())"><ui-icon name="menu"/></button><a routerLink="/">Workspace</a><ui-icon name="chevron"/><strong>{{pageTitle()}}</strong></div><div class="topbar-actions"><span class="connection" [class.offline]="!p.online()"><span class="tiny-dot" [class.green]="p.online()"></span>{{!p.loaded() ? 'Connecting…' : p.online() ? 'API connected' : 'API offline'}}</span><button class="icon-button" aria-label="Refresh workspace" (click)="p.refresh()"><ui-icon name="refresh"/></button></div></header>
-    <main id="main-content" tabindex="-1">@if (p.loaded() && !p.online()) {<div class="offline-banner" role="alert"><ui-icon name="warning"/><div><strong>Cannot reach the Spring Boot API.</strong><span>Start the backend, then refresh to reconnect. Previously loaded results may be out of date.</span></div><button class="button secondary small" (click)="p.refresh()">Reconnect</button></div>} @if (p.online() && !p.engine()) {<div class="offline-banner"><ui-icon name="warning"/><div><strong>Pipeline files could not be found.</strong><span>Check the pipeline engine location in the server configuration.</span></div></div>}
+    <div class="main-shell"><header class="topbar"><div class="breadcrumb"><button class="icon-button mobile-menu" aria-label="Open navigation" (click)="menuOpen.set(!menuOpen())"><ui-icon name="menu"/></button><a routerLink="/">Workspace</a><ui-icon name="chevron"/><strong>{{pageTitle()}}</strong></div><div class="topbar-actions">
+      @if (p.databaseInUse()) {
+        @let database = p.databaseStatus();
+        <div class="database-pill-wrap">
+          <button type="button" class="connection database-pill" [class.ok]="database?.reachable === true" [class.down]="!!database && database.reachable !== true" aria-haspopup="dialog" aria-controls="database-panel" [attr.aria-expanded]="p.databasePanelOpen()" [attr.aria-label]="'Database: ' + databasePillText() + '. Show details'" (click)="p.databasePanelOpen.set(!p.databasePanelOpen())"><ui-icon name="database"/><span class="database-pill-text">{{databasePillText()}}</span><span class="tiny-dot" [class.green]="database?.reachable === true" [class.red]="!!database && database.reachable !== true"></span></button>
+          @if (p.databasePanelOpen()) {
+            <div class="database-popover" id="database-panel" role="dialog" aria-label="Database connection">
+              <div class="database-popover-head" role="status" aria-live="polite">
+                <span class="database-popover-icon" [class.ok]="database?.reachable === true" [class.down]="!!database && database.reachable !== true" aria-hidden="true">@if (!database) {<span class="spinner"></span>} @else if (database.reachable === true) {<ui-icon name="database"/>} @else {<ui-icon name="warning"/>}</span>
+                <div>
+                  @if (!database) {<strong>Checking the database…</strong><small>A read-only check. Nothing is changed.</small>}
+                  @else if (database.reachable === true) {<strong>Connected to <span class="database-name">{{database.database}}</span></strong><small>Read-only connection check passed{{database.checkedAt ? ' at ' + (database.checkedAt | date:'shortTime') : ''}}</small>}
+                  @else if (database.reachable === false) {<strong>Database not reachable</strong><small>{{database.message}}</small>}
+                  @else {<strong>Database status unavailable</strong><small>{{database.message}}</small>}
+                </div>
+                <button type="button" class="icon-button database-popover-close" aria-label="Close database details" (click)="p.databasePanelOpen.set(false)"><ui-icon name="close"/></button>
+              </div>
+              @if (database && database.reachable !== true) {<p class="database-popover-note">Starting a run checks the database again first, so nothing is uploaded while it is down.</p>}
+              <div class="database-popover-actions">@if (database?.reachable === true) {<span class="database-ready"><ui-icon name="check"/>Ready</span>}<button type="button" class="database-retry" [disabled]="p.databaseChecking()" (click)="p.checkDatabase(0)"><ui-icon name="refresh"/>{{p.databaseChecking() ? 'Checking…' : 'Check again'}}</button></div>
+            </div>
+          }
+        </div>
+      }
+      @if (p.isAdmin()) {
+        @let notices = p.pendingNotices();
+        <div class="pending-bell-wrap">
+          <button type="button" class="icon-button pending-bell" aria-haspopup="dialog" aria-controls="pending-panel" [attr.aria-expanded]="p.pendingPanelOpen()" [attr.aria-label]="pendingLabel()" [title]="pendingLabel()" (click)="p.togglePendingPanel()"><ui-icon name="bell"/>@if (notices?.unread) {<span class="pending-count" aria-hidden="true">{{notices!.unread > 9 ? '9+' : notices!.unread}}</span>}</button>
+          @if (p.pendingPanelOpen()) {
+            <div class="pending-popover" id="pending-panel" role="dialog" aria-label="Files ready to push to the database">
+              <div class="pending-popover-head"><div><strong>Ready to push to the database</strong><small>Files that passed SOT validation, waiting in Pending</small></div><button type="button" class="icon-button pending-popover-close" aria-label="Close the list of files ready to push" (click)="p.pendingPanelOpen.set(false)"><ui-icon name="close"/></button></div>
+              @if (!notices) {<p class="pending-empty" role="status">Loading…</p>}
+              @else if (!notices.items.length) {<p class="pending-empty">No files are waiting. When someone sends a file that passed SOT validation to Pending, it appears here.</p>}
+              @else {<ul class="pending-list">@for (item of notices.items; track item.uri) {
+                <li><span class="pending-file-icon" aria-hidden="true"><ui-icon name="file"/></span><div class="pending-item-body"><strong [title]="item.uri">{{p.pendingName(item)}}</strong><small>{{p.asset(item.asset)}} · {{item.records | number}} {{item.records === 1 ? 'record' : 'records'}} · {{p.size(item.bytes)}}</small><small>SOT {{item.sotStatus === 'WARNING' ? 'passed with warnings' : 'passed'}} in <a class="pending-run" [routerLink]="['/runs', item.runId]" (click)="p.pendingPanelOpen.set(false)">{{item.runId}}</a></small><small>Sent by {{p.userLabel(item.sentBy)}} · {{item.sentAt | date:'MMM d, h:mm a'}}</small><button type="button" class="button primary small" (click)="pushPending(item)"><ui-icon name="database"/> Push to database</button></div></li>
+              }</ul>}
+            </div>
+          }
+        </div>
+      }
+      <span class="connection" [class.offline]="!p.online()"><span class="tiny-dot" [class.green]="p.online()"></span>{{!p.loaded() ? 'Connecting…' : p.online() ? 'API connected' : 'Connection issue'}}</span><button class="icon-button" aria-label="Refresh workspace" (click)="p.refresh()"><ui-icon name="refresh"/></button></div></header>
+    <main id="main-content" tabindex="-1">@if (p.loaded() && !p.online()) {<div class="offline-banner" role="alert"><ui-icon name="warning"/><div><strong>Unable to refresh workspace</strong><span>{{p.connectionError() || 'Live data could not be updated. Reconnect to try again.'}}</span><small>Previously loaded results may be out of date.</small></div><button class="button secondary small" (click)="p.refresh()">Reconnect</button></div>} @if (p.online() && !p.engine()) {<div class="offline-banner"><ui-icon name="warning"/><div><strong>Pipeline files could not be found.</strong><span>Check the pipeline engine location in the server configuration.</span></div></div>}
       <router-outlet/>
     </main></div></div>
   @if (p.toast()) {<div class="toast" role="alert"><ui-icon name="info"/><span>{{p.toast()}}</span><button class="icon-button" aria-label="Dismiss notification" (click)="p.toast.set('')"><ui-icon name="close"/></button></div>}
@@ -974,9 +1464,9 @@ class NativeReportView {
               <button class="button secondary small" [disabled]="p.previewLoading()" (click)="p.showPreview(report)">View {{p.reportType(report)}}</button>
             }
           } @else if (preview.data.kind === 'stage_findings') {
-            <p>{{preview.data.findings | number}} failed or unverified checks out of {{preview.data.totalRows | number}} results. Failures are shown first.</p>
-            <p>SOT ignore decisions do not hide these results. Downloads include every result.</p>
-            <p>{{preview.data.rows.length}} rows shown{{preview.data.truncated ? ' (preview only)' : ''}}.</p>
+            @if (checksSummary(preview.data); as summary) {<p>{{summary}}</p>} @else {<p>{{preview.data.findings | number}} failed or unverified checks out of {{preview.data.totalRows | number}} results. Failures are shown first.</p>}
+            <p>SOT ignore decisions do not hide these results. Downloads include every {{preview.data.onlyFindings ? 'finding' : 'result'}}.</p>
+            @if (preview.data.rows.length) {<p>{{preview.data.rows.length}} rows shown{{preview.data.truncated ? ' (preview only)' : ''}}.</p>}
           } @else if (preview.data.kind === 'pipeline_summary') {
             <p>Overall result and grouped results from this execution. A record may appear in more than one group.</p>
           } @else if (preview.data.kind === 'detailed_report') {
@@ -1032,7 +1522,7 @@ class NativeReportView {
           } @else {
             <table [class.detailed-results]="preview.data.kind === 'detailed_report' || preview.data.kind === 'stage_findings'"><thead><tr>@for (column of preview.data.columns; track $index) {<th>{{column.replaceAll('_', ' ')}}</th>}</tr></thead><tbody>@for (row of preview.data.rows; track $index) {<tr [class.report-warning-row]="preview.data.kind === 'detailed_report' && previewCell(preview.data, row, 'severity') === 'WARNING'">@for (value of row; track $index; let columnIndex = $index) {<td [title]="value" [class.wide-report-cell]="['message', 'expected_value', 'suggested_action', 'record_id'].includes(preview.data.columns[columnIndex])">@if (preview.data.columns[columnIndex] === 'status') {<status-badge [status]="reportStatus(value)"/>} @else { {{value}} }</td>}</tr>}</tbody></table>
           }
-          @if (!preview.data.rows.length) {<div class="empty"><ui-icon name="check"/><h3>{{preview.data.kind === 'native_qa_report' ? (preview.data.showingIgnored ? 'No ignored SOT findings' : 'No active SOT findings') : 'No findings in this report'}}</h3>@if (preview.data.kind === 'native_qa_report' && stageReports(preview.report).length) {<p>Open the results linked above to review checks from the later stages.</p>}</div>}
+          @if (!preview.data.rows.length) {<div class="empty"><ui-icon name="check"/><h3>{{preview.data.kind === 'native_qa_report' ? (preview.data.showingIgnored ? 'No ignored SOT findings' : 'No active SOT findings') : preview.data.onlyFindings && preview.data.checks ? 'Every check passed' : 'No findings in this report'}}</h3>@if (preview.data.kind === 'native_qa_report' && stageReports(preview.report).length) {<p>Open the results linked above to review checks from the later stages.</p>}</div>}
         </div>
         <div class="modal-footer"><button class="button secondary" (click)="p.preview.set(null)">Close preview</button>@if (preview.report.hasJson) {<a class="button secondary" [href]="p.jsonDownload(preview.report)"><ui-icon name="download"/>Download JSON</a>}<a class="button primary" [href]="p.download(preview.report)"><ui-icon name="download"/>Download CSV</a></div>
       </section>
@@ -1043,16 +1533,36 @@ class NativeReportView {
 class App {
   p = inject(Portal); router = inject(Router); menuOpen = signal(false);
   navGroups = ['Main', 'Data operations', 'System'];
-  nav = [{path: '/', icon: 'grid', name: 'Dashboard', group: 'Main'}, {path: '/run', icon: 'play', name: 'Run Pipeline', group: 'Data operations'}, {path: '/history', icon: 'history', name: 'Execution History', group: 'Data operations'}, {path: '/qa-review', icon: 'shield', name: 'QA Review', group: 'Data operations'}, {path: '/reports', icon: 'file', name: 'Report Library', group: 'Data operations'}, {path: '/configuration', icon: 'settings', name: 'Configuration', group: 'System'}];
+  nav = [{path: '/', icon: 'grid', name: 'Dashboard', group: 'Main'}, {path: '/run', icon: 'play', name: 'Run Pipeline', group: 'Data operations'}, {path: '/history', icon: 'history', name: 'Execution History', group: 'Data operations'}, {path: '/qa-review', icon: 'shield', name: 'QA Review', group: 'Data operations'}, {path: '/reports', icon: 'file', name: 'Report Library', group: 'Data operations'}, {path: '/configuration', icon: 'settings', name: 'Configuration', group: 'System'}, {path: '/activity', icon: 'clock', name: 'Activity Log', group: 'System'}];
   reviewParams() { const run = this.p.selected(); return run && run.mode !== 'load' && ['PASSED', 'FAILED', 'WARNING'].includes(run.status) ? {run: run.id} : null; }
-  navFor(group: string) { return this.nav.filter(item => item.group === group); }
+  navFor(group: string) { return this.nav.filter(item => item.group === group && (item.path !== '/activity' || this.p.isAdmin())); }
   pageTitle() { const path = this.router.url.split('?')[0]; return path.startsWith('/runs/') ? 'Run details' : this.nav.find(item => item.path === path)?.name || 'Dashboard'; }
   previewCell(data: Preview, row: string[], column: string) { const index = data.columns.indexOf(column); return index < 0 ? "" : row[index] || ""; }
   summaryGroups(data: Preview) { return data.rows.filter(row => this.previewCell(data, row, 'row_type') === 'FINDING_GROUP'); }
   summaryValue(data: Preview, column: string) { return this.previewCell(data, data.rows.find(row => this.previewCell(data, row, 'row_type') === 'RUN') || data.rows[0] || [], column); }
   reportStatus(status: string) { return status === 'PASS' ? 'PASSED' : status === 'FAIL' ? 'FAILED' : status; }
+  checksSummary = checksSummary;
   stageReports(report: Report) { return this.p.reports().filter(item => item.runId === report.runId && ['Database QA results', 'JSON QA results', 'Execution failure'].includes(item.type)); }
-  closeOverlay() { this.p.preview.set(null); this.menuOpen.set(false); }
+  closeOverlay() { this.p.preview.set(null); this.menuOpen.set(false); this.p.databasePanelOpen.set(false); this.p.pendingPanelOpen.set(false); }
+  databasePillText() {
+    const status = this.p.databaseStatus();
+    return !status ? 'Checking database…' : status.reachable === true ? status.database || 'Database connected' : status.reachable === false ? 'Database not reachable' : 'Database status unknown';
+  }
+  /** A click outside the database pill or the bell, and their popovers, closes that popover. */
+  closePopovers(event: Event) {
+    const inside = (selector: string) => event.target instanceof Element && !!event.target.closest(selector);
+    if (this.p.databasePanelOpen() && !inside('.database-pill-wrap')) this.p.databasePanelOpen.set(false);
+    if (this.p.pendingPanelOpen() && !inside('.pending-bell-wrap')) this.p.pendingPanelOpen.set(false);
+  }
+  pendingLabel() {
+    const unread = this.p.pendingNotices()?.unread || 0;
+    return 'Files ready to push to the database' + (unread ? ', ' + unread + ' new' : '');
+  }
+  /** Opens Run Pipeline on this Pending file, in Full pipeline, so an admin can load it. */
+  pushPending(item: SentFile) {
+    this.p.pendingPanelOpen.set(false);
+    void this.router.navigate(['/run'], {queryParams: {source: 'pending', file: item.sourceId}});
+  }
 }
 
 bootstrapApplication(App, {providers: [provideRouter([
@@ -1060,5 +1570,6 @@ bootstrapApplication(App, {providers: [provideRouter([
   {path: '', component: Dashboard, title: 'Dashboard | Barkr QA'}, {path: 'run', component: RunPage, title: 'Run Pipeline | Barkr QA'},
   {path: 'history', component: HistoryPage, title: 'Execution History | Barkr QA'}, {path: 'reports', component: ReportsPage, title: 'Report Library | Barkr QA'},
   {path: 'qa-review', component: QaReviewPage, title: 'QA Review | Barkr QA'},
+  {path: 'activity', component: ActivityPage, title: 'Activity Log | Barkr QA'},
   {path: 'configuration', component: ConfigPage, title: 'Configuration | Barkr QA'}, {path: 'runs/:id', component: DetailPage, title: 'Run Details | Barkr QA'}, {path: '**', redirectTo: ''}
 ])]}).catch(console.error);

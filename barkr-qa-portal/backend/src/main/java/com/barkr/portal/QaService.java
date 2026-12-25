@@ -18,6 +18,7 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
@@ -29,6 +30,9 @@ public class QaService {
     static final Set<String> TERMINAL = Set.of("PASSED", "FAILED", "WARNING", "CANCELLED");
     /** The bridge's saved SOT pass; only a run that has one can skip SOT validation when it resumes. */
     static final String SOT_RESULT = "sot_gate.json";
+    static final String ACTIVE_RUN = "Another QA run is active. Wait for it to finish or cancel it.";
+    /** Existing-file ids of Pending files start with this; Final_Dataset ids are the bare digest they always were. */
+    static final String PENDING_SOURCE = "pending-";
     private final Path project, runtime, bridge;
     private final String python;
     private final long timeout;
@@ -37,8 +41,13 @@ public class QaService {
     private final ListingPreview listings;
     private final RunStateStore stateStore;
     private final IssueIgnoreStore issueIgnores;
+    private final SentFiles sentFiles;
+    /** Runs whose file is being sent to Pending right now, so a second click cannot send it twice. */
+    /** Runs whose file is being sent to the bucket right now. */
+    private final Set<String> bucketSends = new HashSet<>();
     private final Map<String, ObjectNode> runs = new LinkedHashMap<>();
     private final Map<String, Path> reportPaths = new ConcurrentHashMap<>();
+    private final Map<String, String> reportRuns = new ConcurrentHashMap<>();
     private final Map<String, Path> nativeReportSources = new ConcurrentHashMap<>();
     private final Map<String, Path> reportJsonSources = new ConcurrentHashMap<>();
     private final Map<String, String> reportNames = new ConcurrentHashMap<>();
@@ -46,8 +55,12 @@ public class QaService {
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
     private Process process;
     private String activeId;
+    /** Set by close(): the worker then leaves the interrupted run for the next start to record. Guarded by this. */
+    private boolean closing;
     /** Hosted mode: the deployment owns the database connection and mapping files, so the portal shows them read-only. */
     private volatile boolean managedConfig;
+    /** Existing files on the Run page. Absent only in unit tests that build the service by hand. */
+    private SourceBucket sourceBucket;
 
     public QaService(ObjectMapper json, @Value("${portal.project-dir}") String project,
             @Value("${portal.runtime-dir}") String runtime, @Value("${portal.bridge}") String bridge,
@@ -58,6 +71,7 @@ public class QaService {
         this.project = Path.of(project).toAbsolutePath().normalize();
         this.runtime = Path.of(runtime).toAbsolutePath().normalize();
         this.issueIgnores = new IssueIgnoreStore(json, this.runtime);
+        this.sentFiles = new SentFiles(json, this.runtime);
         this.listings = new ListingPreview(json, this.runtime);
         this.bridge = Path.of(bridge).toAbsolutePath().normalize();
         Path virtualenv = this.bridge.getParent().getParent().resolve(".venv");
@@ -88,6 +102,8 @@ public class QaService {
 
     @Value("${portal.managed-config:false}")
     void setManagedConfig(boolean managedConfig) { this.managedConfig = managedConfig; }
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setSourceBucket(SourceBucket sourceBucket) { this.sourceBucket = sourceBucket; }
     boolean managedConfig() { return managedConfig; }
 
     public synchronized ObjectNode health() {
@@ -98,15 +114,56 @@ public class QaService {
     }
 
     public synchronized List<ObjectNode> listRuns() {
-        return runs.values().stream().sorted(Comparator.comparing((ObjectNode r) -> r.path("startedAt").asText()).reversed())
+        return runs.values().stream().filter(RunVisibility::canView).sorted(Comparator.comparing((ObjectNode r) -> r.path("startedAt").asText()).reversed())
                 .map(r -> { ObjectNode copy = runDetails(r.path("id").asText()); copy.remove("logs"); return copy; }).toList();
     }
 
     public synchronized ObjectNode getRun(String id) { return requireRun(id).deepCopy(); }
 
+    public synchronized ObjectNode visibleHealth() {
+        ObjectNode result = health();
+        if (!RunVisibility.signedIn() || (activeId != null && !RunVisibility.canView(runs.get(activeId)))) result.putNull("activeRun");
+        return result;
+    }
+
+    /** Missing and inaccessible runs have no mode usable by request authorization. */
+    public synchronized String runModeForAuthorization(String id) {
+        ObjectNode run = runs.get(id);
+        return run != null && RunVisibility.canView(run) ? run.path("mode").asText() : "";
+    }
+
+    /**
+     * What a run means for the person reading it. The stored status stays as it is (history, API and reports use it);
+     * a FAILED run is split into checks that finished and found problems, and an execution that stopped with an error.
+     */
+    static String outcome(JsonNode run) {
+        return switch (run.path("status").asText()) {
+            case "PASSED" -> "passed";
+            case "WARNING" -> "warning";
+            case "CANCELLED" -> "cancelled";
+            case "FAILED" -> run.path("error").asText("").isBlank() ? "findings" : "stopped";
+            default -> "running";
+        };
+    }
+
     /** Failed and cancelled runs say whether, and where, they can resume. */
     public synchronized ObjectNode runDetails(String id) {
         ObjectNode run = getRun(id);
+        run.put("outcome", outcome(run));
+        if (!TERMINAL.contains(run.path("status").asText())) {
+            String worker = run.path("status").asText().equals("QUEUED") ? "QUEUED"
+                    : id.equals(activeId) && process != null ? (process.isAlive() ? "RUNNING" : "FINALIZING") : "UNKNOWN";
+            run.putObject("live").put("workerState", worker).put("checkedAt", Instant.now().toString());
+        }
+        ObjectNode offer = sendOffer(run);
+        if (offer != null) run.set("sendOffer", offer);
+        if (run.path("pending").isObject()) {
+            // The run recorded the entry when it sent the file; a later load marks the shared entry, so show that one.
+            try {
+                ObjectNode current = sentFiles.latestByUri().get(run.path("pending").path("uri").asText());
+                if (current != null && current.path("runId").asText().equals(id)) run.set("pending", current);
+            } catch (IOException unreadable) { /* The run keeps the entry it recorded. */ }
+        }
         if (stopped(run)) {
             ResumePoint point = resumePoint(run);
             ObjectNode resume = run.putObject("resume").put("available", point.stage() != null);
@@ -134,7 +191,7 @@ public class QaService {
         if (!Set.of("check", "input").contains(mode)) return ResumePoint.unavailable("Database QA has no finished stage to keep. Rerun it from the start.");
         Map<String, String> stages = new HashMap<>();
         for (JsonNode stage : run.path("stages")) stages.put(stage.path("id").asText(), stage.path("status").asText());
-        if (!Set.of("PASSED", "WARNING").contains(stages.getOrDefault("sot", ""))) return ResumePoint.unavailable("SOT validation did not finish in this run, so there is nothing to keep. Rerun it from the start.");
+        if (!Set.of("PASSED", "WARNING").contains(stages.getOrDefault("sot", ""))) return ResumePoint.unavailable("SOT validation did not complete. Select 'Rerun from start' to try again.");
         Path dir = runtime.resolve(id);
         if (!Files.isRegularFile(dir.resolve("artifacts").resolve(SOT_RESULT), LinkOption.NOFOLLOW_LINKS))
             return ResumePoint.unavailable("This run has no reusable SOT result: it started before resuming was available, or its source or SOT rules changed. Rerun it from the start.");
@@ -161,13 +218,14 @@ public class QaService {
      * Continue a stopped run in place: SOT validation is reused (the bridge first proves its source, rules and checker
      * are unchanged) and every stage from the stopped one runs again. The loader skips JSON IDs that are already loaded.
      */
-    @org.springframework.security.access.prepost.PreAuthorize("@pipelineAccess.mayRun(@qaService.getRun(#id).path('mode').asText(), authentication)")
+    @org.springframework.security.access.prepost.PreAuthorize("@pipelineAccess.mayRun(@qaService.runModeForAuthorization(#id), authentication)")
     public synchronized ObjectNode resume(String id) throws IOException {
         ObjectNode run = requireRun(id);
+        ActivityLog.run(run);
         if (!TERMINAL.contains(run.path("status").asText())) throw error(HttpStatus.CONFLICT, "This run is still active.");
         ResumePoint point = resumePoint(run);
         if (point.stage() == null) throw error(HttpStatus.CONFLICT, point.reason());
-        if (activeId != null) throw error(HttpStatus.CONFLICT, "Another QA run is active. Wait for it to finish or cancel it.");
+        if (activeId != null) throw error(HttpStatus.CONFLICT, ACTIVE_RUN);
         if (!Files.isRegularFile(project.resolve("main.py")) || !Files.isRegularFile(bridge)) throw error(HttpStatus.SERVICE_UNAVAILABLE, "The QA engine or bridge could not be found. Check server configuration.");
         Path input = retainedInput(id);
         // A review built from the stopped attempt would describe results this attempt replaces.
@@ -184,14 +242,15 @@ public class QaService {
             ObjectNode stage = (ObjectNode) node;
             reached |= stage.path("id").asText().equals(point.stage());
             // Record selection is repeated from the retained source, so validation runs again too.
-            if (reached || stage.path("id").asText().equals("validation")) { stage.put("status", "PENDING"); stage.remove("message"); }
+            if (reached || stage.path("id").asText().equals("validation")) { stage.put("status", "PENDING"); stage.remove(List.of("message", "startedAt", "completedAt")); }
         }
-        resumed.remove(List.of("error", "completedAt", "recoveredFromReports"));
+        resumed.remove(List.of("error", "completedAt", "recoveredFromReports", "progress", "lastProgressAt", "lastEventAt"));
         resumed.put("status", "QUEUED").put("resumedAt", now).put("listingCountKnown", false);
         resumed.set("counts", json.createObjectNode().put("records", 0).put("checks", 0).put("passed", 0).put("failed", 0).put("warnings", 0));
         log(resumed, "Resuming from " + label + " after the earlier attempt " + (run.path("status").asText().equals("CANCELLED") ? "was cancelled" : "stopped")
                 + ". SOT validation is reused only if the source file, SOT rules and checker are unchanged" + (point.stage().equals("push") ? "; records that are already loaded are skipped." : "."));
         persist(resumed); // If the new state cannot be saved, the stopped run stays as it was.
+        ActivityLog.detail("stage", point.stage());
         runs.put(id, resumed);
         activeId = id;
         Integer limit = resumed.has("limit") ? resumed.path("limit").asInt() : null;
@@ -210,9 +269,10 @@ public class QaService {
     }
     Path reviewTool() { return bridge.resolveSibling("review_tools.py"); }
 
-    @org.springframework.security.access.prepost.PreAuthorize("@pipelineAccess.mayRun(@qaService.getRun(#id).path('mode').asText(), authentication)")
+    @org.springframework.security.access.prepost.PreAuthorize("@pipelineAccess.mayRun(@qaService.runModeForAuthorization(#id), authentication)")
     public synchronized ObjectNode replay(String id, Path correctedInput, int revision) throws IOException {
         ObjectNode parent = requireRun(id);
+        ActivityLog.run(parent);
         if (!TERMINAL.contains(parent.path("status").asText())) throw error(HttpStatus.CONFLICT, "Wait for this run to finish before rerunning it.");
         String mode = parent.path("mode").asText();
         Path input = correctedInput;
@@ -267,6 +327,7 @@ public class QaService {
         log(child, "Revalidation of " + id + (revision > 0 ? ", correction revision " + revision : ""));
         persist(parent);
         persist(child);
+        ActivityLog.run(child);
         return child.deepCopy();
     }
 
@@ -283,43 +344,306 @@ public class QaService {
         public void transferTo(File destination) throws IOException { Files.copy(path, destination.toPath(), StandardCopyOption.REPLACE_EXISTING); }
     }
 
-    private ObjectNode requireRun(String id) {
+    private synchronized ObjectNode requireRun(String id) {
         ObjectNode run = runs.get(id);
-        if (run == null) throw error(HttpStatus.NOT_FOUND, "Run not found.");
+        if (run == null || !RunVisibility.canView(run)) throw error(HttpStatus.NOT_FOUND, "Run not found.");
         return run;
     }
 
     private static ResponseStatusException error(HttpStatus status, String message) { return new ResponseStatusException(status, message); }
 
-    private Map<String, Path> sourcePaths(String mode) throws IOException {
-        Path dir = project.resolve(mode.equals("check") ? "check" : "input");
-        Map<String, Path> files = new LinkedHashMap<>();
-        if (Files.isDirectory(dir)) try (Stream<Path> stream = Files.list(dir)) {
-            for (Path path : stream.filter(p -> Files.isRegularFile(p) && !Files.isSymbolicLink(p) && p.toString().toLowerCase().endsWith(".json")).sorted().toList()) {
-                if (path.toRealPath().startsWith(project.toRealPath())) files.put(digest(path.toString()), path);
-            }
-        }
-        return files;
+    /** "Existing files": one folder of the source bucket. Its files have no recorded owner, so only admins may list or use them. */
+    private List<SourceBucket.SourceObject> sourceObjects(String folder) {
+        if (!RunVisibility.canViewUnowned()) return List.of();
+        if (sourceBucket == null) throw error(HttpStatus.CONFLICT, "Existing files are not configured on this portal.");
+        return sourceBucket.list(folder);
     }
 
-    public List<ObjectNode> sources(String mode) throws IOException {
+    static String sourceId(SourceBucket.SourceObject object) {
+        return (object.folder().equals(SourceBucket.PENDING) ? PENDING_SOURCE : "") + digest(object.name());
+    }
+
+    private SourceBucket.SourceObject sourceObject(String sourceId) {
+        String folder = sourceId.startsWith(PENDING_SOURCE) ? SourceBucket.PENDING : SourceBucket.FINAL;
+        for (var object : sourceObjects(folder)) if (sourceId(object).equals(sourceId)) return object;
+        throw error(HttpStatus.BAD_REQUEST, "The selected file is unavailable. Refresh Existing files and choose it again.");
+    }
+
+    public List<ObjectNode> sources(String mode) throws IOException { return sources(mode, "final"); }
+
+    /** {@code folder} is "final" (Final_Dataset) or "pending"; a file the portal sent carries who sent it, the run that verified it and whether it is loaded. */
+    public List<ObjectNode> sources(String mode, String folder) throws IOException {
         if (!Set.of("load", "input", "check").contains(mode)) throw error(HttpStatus.BAD_REQUEST, "Unknown source mode.");
+        String bucketFolder = switch (folder) {
+            case "final" -> SourceBucket.FINAL;
+            case "pending" -> SourceBucket.PENDING;
+            default -> throw error(HttpStatus.BAD_REQUEST, "Unknown source folder.");
+        };
+        List<SourceBucket.SourceObject> objects = sourceObjects(bucketFolder);
+        Map<String, ObjectNode> sent = objects.isEmpty() ? Map.of() : sentFiles.latestByUri();
         List<ObjectNode> result = new ArrayList<>();
-        for (var entry : sourcePaths(mode).entrySet()) result.add(json.createObjectNode().put("id", entry.getKey())
-                .put("name", entry.getValue().getFileName().toString()).put("bytes", Files.size(entry.getValue())));
+        for (var object : objects) {
+            String uri = sourceBucket.uri(object);
+            ObjectNode source = json.createObjectNode().put("id", sourceId(object)).put("name", object.fileName())
+                    .put("asset", object.asset()).put("uri", uri).put("bytes", object.bytes()).put("updated", object.updated());
+            ObjectNode entry = sent.get(uri);
+            // A file replaced in the bucket since the portal sent it is not the file that was verified.
+            if (entry != null && entry.path("generation").asLong() == object.generation()) source.set("sent", entry);
+            result.add(source);
+        }
         return result;
+    }
+
+    private static String stageStatus(JsonNode run, String stageId) {
+        for (JsonNode stage : run.path("stages")) if (stage.path("id").asText().equals(stageId)) return stage.path("status").asText();
+        return "";
+    }
+
+    private static boolean fromPending(JsonNode run) { return run.path("sourceUri").asText("").contains("/" + SourceBucket.PENDING + "/"); }
+    private static boolean fromFinalDataset(JsonNode run) { return run.path("sourceUri").asText("").contains("/" + SourceBucket.FINAL + "/"); }
+    private static String folderOf(String uri) { return uri.contains("/" + SourceBucket.FINAL + "/") ? SourceBucket.FINAL : SourceBucket.PENDING; }
+
+    /** A Full pipeline or Load only run that pushed every record of its file: no listing limit or selection, and the push passed. */
+    private static boolean loadedWholeFile(JsonNode run) {
+        return Set.of("check", "load").contains(run.path("mode").asText()) && !run.has("limit") && !run.has("selectedRows")
+                && stageStatus(run, "push").equals("PASSED");
+    }
+
+    /** The entry for the Pending file this run started from, or null when the portal did not send that file there. */
+    private ObjectNode sentPendingEntry(JsonNode run) {
+        if (!fromPending(run)) return null;
+        try { return sentFiles.latestByUri().get(run.path("sourceUri").asText()); }
+        catch (IOException unreadable) { return null; }
+    }
+
+    /**
+     * Where this finished run's file can go in the source bucket, or why it cannot. Pending holds files that passed SOT and
+     * wait for an admin to push them; Final_Dataset holds files already in the database.
+     * <ul>
+     * <li>Final_Dataset: a run that loaded every record of a file that passed SOT. That is a Full pipeline run, or a Full
+     *     pipeline or Load only run on a file the portal sent to Pending (Load only checks no SOT, so it relies on the SOT
+     *     pass recorded when the file was sent, and only for the same bytes). The Pending copy stays, marked loaded.</li>
+     * <li>Pending: a SOT &amp; JSON QA or Full pipeline run whose SOT passed (warnings allowed, the same gate as loading)
+     *     but that did not load every record.</li>
+     * </ul>
+     * A file goes to one asset type's folder, so it must hold one asset type. Null when the run is not one that could be
+     * sent: still running, SOT did not pass, a Load only run of any other file, or already sent.
+     */
+    private ObjectNode sendOffer(ObjectNode run) {
+        String mode = run.path("mode").asText();
+        if (!TERMINAL.contains(run.path("status").asText()) || run.has("pending") || run.has("finalDataset")) return null;
+        boolean loaded = loadedWholeFile(run);
+        ObjectNode verified = null;
+        if (mode.equals("load")) {
+            verified = loaded ? sentPendingEntry(run) : null;
+            if (verified == null) return null;
+        } else if (!Set.of("input", "check").contains(mode) || !Set.of("PASSED", "WARNING").contains(stageStatus(run, "sot"))) return null;
+        String folder = loaded ? SourceBucket.FINAL : SourceBucket.PENDING, reason = null, asset = null;
+        if (fromFinalDataset(run)) reason = "This file came from a Final_Dataset folder, which holds the files already in the database.";
+        else if (!loaded && fromPending(run)) reason = "This file came from a Pending folder, so it is already there.";
+        else if (sourceBucket == null) reason = "Cloud Storage is not configured on this portal.";
+        else if (verified != null) {
+            if (!verified.path("fileSha256").asText().equals(run.path("fileSha256").asText()))
+                reason = "This file changed since " + verified.path("runId").asText() + " sent it to Pending, so the SOT result recorded then does not apply to it.";
+            else asset = verified.path("asset").asText();
+        }
+        else if (!run.path("fileAssets").isObject()) reason = "This run started before the portal recorded each file's asset types. Rerun it to send the file to " + folder + ".";
+        else {
+            List<String> assets = new ArrayList<>();
+            long unknown = 0;
+            for (var entry : run.path("fileAssets").properties()) {
+                if (entry.getKey().equals("unknown")) unknown += entry.getValue().asLong();
+                else if (entry.getValue().asLong() > 0) assets.add(entry.getKey());
+            }
+            if (unknown > 0) reason = unknown + (unknown == 1 ? " record has" : " records have") + " no supported asset_type, so the file has no " + folder + " folder. Correct asset_type and check the file again.";
+            else if (assets.isEmpty()) reason = "The file has no records to load.";
+            else if (assets.size() > 1) reason = "The file holds " + String.join(", ", assets) + " records, and each " + folder + " folder holds one asset type. Split the file by asset type and check each part.";
+            else asset = assets.get(0);
+        }
+        ObjectNode offer = json.createObjectNode().put("available", asset != null).put("target", folder);
+        if (asset == null) return offer.put("reason", reason);
+        offer.put("asset", asset).put("folder", sourceBucket.folderUri(asset, folder));
+        if (folder.equals(SourceBucket.FINAL) && fromPending(run)) offer.put("fromPending", true);
+        return offer;
+    }
+
+    /** Sends a file whose SOT validation passed, but that is not yet fully loaded, to its asset type's Pending folder; the admins are notified. */
+    @org.springframework.security.access.prepost.PreAuthorize("@pipelineAccess.mayRun(@qaService.runModeForAuthorization(#id), authentication)")
+    public ObjectNode sendToPending(String id) throws IOException { return send(id, SourceBucket.PENDING); }
+
+    /** Sends a file that passed SOT and whose every record this run loaded to its asset type's Final_Dataset folder. */
+    @org.springframework.security.access.prepost.PreAuthorize("@pipelineAccess.mayRun(@qaService.runModeForAuthorization(#id), authentication)")
+    public ObjectNode sendToFinalDataset(String id) throws IOException { return send(id, SourceBucket.FINAL); }
+
+    /**
+     * Adds the run's own copy of its file (the bytes SOT validated, unchanged) to {@code <Asset>/<folder>/}, the folder
+     * {@link #sendOffer} names. An object already there is never replaced: a name that is taken gets the run ID added. The
+     * upload runs outside the service lock, so it never holds up other requests.
+     *
+     * <p>When SOT passed only because QA accepted findings (Ignore, carried into a rerun or from the Pending entry), those
+     * decisions go with the file, so a run that checks it from the bucket applies the same ones.
+     */
+    private ObjectNode send(String id, String folder) throws IOException {
+        String asset, sha256, by = RunVisibility.signedIn() ? RunVisibility.authentication().getName() : "";
+        Path input, accepted;
+        ObjectNode verified, carried;
+        synchronized (this) {
+            ObjectNode run = requireRun(id);
+            ActivityLog.run(run);
+            ObjectNode already = run.has("finalDataset") ? (ObjectNode) run.path("finalDataset") : run.has("pending") ? (ObjectNode) run.path("pending") : null;
+            if (already != null) throw error(HttpStatus.CONFLICT, "This file is already in " + already.path("uri").asText() + ".");
+            ObjectNode offer = sendOffer(run);
+            if (offer == null || !offer.path("target").asText().equals(folder)) throw error(HttpStatus.CONFLICT, folder.equals(SourceBucket.PENDING)
+                    ? "Only a finished SOT & JSON QA or Full pipeline run whose SOT validation passed, and that did not load every record, can send its file to Pending."
+                    : "Only a run that loaded every record of a file whose SOT validation passed can send it to Final_Dataset.");
+            if (!offer.path("available").asBoolean()) throw error(HttpStatus.CONFLICT, offer.path("reason").asText());
+            input = retainedInput(id);
+            if (input == null) throw error(HttpStatus.CONFLICT, "The retained source file is unavailable.");
+            accepted = runtime.resolve(id).resolve("review/inherited-ignores.json");
+            if (!run.has("inheritedIgnoreCount")) accepted = null;
+            else if (!Files.isRegularFile(accepted, LinkOption.NOFOLLOW_LINKS))
+                throw error(HttpStatus.CONFLICT, "The SOT findings QA accepted for this run are unavailable, so a later SOT check of the file would fail. Rerun the file before sending it.");
+            // Load only checks no SOT: it relies on the Pending entry, whose recorded SOT result and decisions go along.
+            verified = run.path("mode").asText().equals("load") ? sentPendingEntry(run) : null;
+            carried = verified != null && verified.path("acceptedFindings").isObject() ? (ObjectNode) verified.path("acceptedFindings") : null;
+            if (!bucketSends.add(id)) throw error(HttpStatus.CONFLICT, "This file is being sent to " + folder + ". Refresh the run in a moment.");
+            asset = offer.path("asset").asText();
+            sha256 = run.path("fileSha256").asText("");
+            ActivityLog.detail("asset", asset);
+        }
+        try {
+            if (sha256.isBlank()) sha256 = fileDigest(input);
+            // Kept before the upload: a file in the bucket never lacks the decisions its SOT pass relied on.
+            if (accepted != null) sentFiles.saveAcceptedFindings(id, accepted);
+            String name = input.getFileName().toString();
+            var object = sourceBucket.add(asset, folder, name, input);
+            if (object == null) object = sourceBucket.add(asset, folder, name.replaceFirst("(?i)\\.json$", "") + "_" + id + ".json", input);
+            if (object == null) throw error(HttpStatus.CONFLICT, sourceBucket.folderUri(asset, folder) + " already holds " + name + " and a copy named after this run. Refresh the run to check whether it was sent.");
+            synchronized (this) {
+                ObjectNode run = runs.get(id);
+                long records = 0;
+                if (verified != null) records = verified.path("records").asLong();
+                else for (JsonNode count : run.path("fileAssets")) records += count.asLong();
+                String uri = sourceBucket.uri(object), at = Instant.now().toString();
+                ObjectNode sent = json.createObjectNode().put("uri", uri).put("name", object.fileName()).put("asset", asset).put("bytes", object.bytes())
+                        .put("generation", object.generation()).put("sourceId", sourceId(object)).put("records", records).put("runId", id)
+                        .put("fileSha256", sha256).put("sentBy", by).put("sentAt", at)
+                        .put("sotStatus", verified != null ? verified.path("sotStatus").asText() : stageStatus(run, "sot"));
+                // The run whose SOT check the file passed, when it is not this one (a Load only run of a Pending file).
+                if (verified != null) sent.put("sotRunId", verified.path("sotRunId").asText(verified.path("runId").asText()));
+                if (accepted != null) sent.putObject("acceptedFindings").put("groups", run.path("inheritedIgnoreCount").asInt()).put("runId", id);
+                else if (carried != null) sent.set("acceptedFindings", carried.deepCopy());
+                if (folder.equals(SourceBucket.FINAL)) sent.put("status", "LOADED").put("loadedRunId", id).put("loadedBy", run.path("startedBy").asText(""))
+                        .put("loadedAt", run.path("completedAt").asText(at));
+                sentFiles.add(sent);
+                run.set(folder.equals(SourceBucket.FINAL) ? "finalDataset" : "pending", sentFiles.latestByUri().getOrDefault(uri, sent));
+                log(run, folder.equals(SourceBucket.PENDING) ? "Sent to " + uri + " for loading. The admins were notified."
+                        : "Sent to " + uri + ", with the files already in the database." + (fromPending(run) ? " The Pending copy stays, marked loaded." : ""));
+                int groups = sent.path("acceptedFindings").path("groups").asInt();
+                if (groups > 0) log(run, "The " + groups + " accepted SOT finding groups go with it: a run that checks it from " + folder + " applies them.");
+                persist(run);
+            }
+        } finally { synchronized (this) { bucketSends.remove(id); } }
+        return runDetails(id);
+    }
+
+    /**
+     * A run started from a file the portal sent to the bucket applies the SOT findings QA accepted when it was sent, so the
+     * file passes SOT as it did then; every other finding stays active. Only for the same bytes: the file's SHA-256 must
+     * match the one recorded at sending, so the decisions never attach to a file that was replaced in the bucket.
+     */
+    private void carrySentDecisions(ObjectNode run, Path dir) throws IOException {
+        if (!run.has("sourceUri")) return;
+        String uri = run.path("sourceUri").asText();
+        ObjectNode entry = sentFiles.latestByUri().get(uri);
+        if (entry == null || !entry.path("acceptedFindings").isObject()) return;
+        String from = entry.path("acceptedFindings").path("runId").asText(), folder = folderOf(uri);
+        if (!entry.path("fileSha256").asText().equals(run.path("fileSha256").asText())) {
+            log(run, "This file changed since " + entry.path("runId").asText() + " sent it to " + folder + ", so the SOT findings QA accepted on " + from + " are not applied.");
+            return;
+        }
+        Path snapshot = sentFiles.acceptedFindings(from);
+        if (snapshot == null) {
+            log(run, "The SOT findings QA accepted on " + from + " are unavailable, so every SOT finding is active.");
+            return;
+        }
+        Path review = dir.resolve("review");
+        Files.createDirectories(review);
+        Files.copy(snapshot, review.resolve("inherited-ignores.json"));
+        int groups = entry.path("acceptedFindings").path("groups").asInt();
+        run.put("inheritedIgnoreCount", groups);
+        log(run, "Applying the " + groups + " SOT finding groups QA accepted on " + from + ", which this file passed SOT with when it was sent to " + folder + "; other findings remain active.");
+    }
+
+    private static String adminName() {
+        if (!RunVisibility.signedIn() || !RunVisibility.canViewUnowned()) throw error(HttpStatus.FORBIDDEN, "Only admins see the files waiting in Pending.");
+        return RunVisibility.authentication().getName();
+    }
+
+    /** Admins: the files waiting in Pending folders, newest first, and how many arrived since this admin last looked. */
+    public ObjectNode pendingNotices() throws IOException {
+        String admin = adminName();
+        ObjectNode result = json.createObjectNode().put("unread", sentFiles.unread(admin));
+        ArrayNode items = result.putArray("items");
+        sentFiles.ready().forEach(items::add);
+        return result;
+    }
+
+    public ObjectNode markPendingNoticesRead() throws IOException {
+        sentFiles.markRead(adminName(), Instant.now());
+        return pendingNotices();
+    }
+
+    /**
+     * A run that loaded a whole Pending file (no limit or listing selection) takes it off the admins' ready list, but only
+     * when it loaded the bytes that were sent: a file replaced in the bucket since then is not the one that was verified.
+     */
+    private void notePendingLoad(ObjectNode run) {
+        if (!fromPending(run) || !loadedWholeFile(run)) return;
+        String uri = run.path("sourceUri").asText();
+        ObjectNode entry = sentPendingEntry(run);
+        if (entry != null && !entry.path("fileSha256").asText().equals(run.path("fileSha256").asText())) {
+            log(run, uri + " changed since " + entry.path("runId").asText() + " sent it to Pending, so it is not marked as loaded there.");
+            return;
+        }
+        try {
+            if (sentFiles.markLoaded(uri, run.path("id").asText(), run.path("startedBy").asText(""), run.path("completedAt").asText(Instant.now().toString())))
+                log(run, "Marked " + uri + " as loaded. It stays in Pending and leaves the admins' ready-to-push list.");
+        } catch (IOException e) { log(run, "The data is loaded, but " + uri + " could not be marked as loaded in the portal."); }
+    }
+
+    private interface SourceCopyUse<T> { T apply(Path copy) throws IOException; }
+
+    /** Downloads a bucket file to local staging (java.io.tmpdir, like an upload), outside the service lock, and removes it afterwards. */
+    private <T> T withSourceCopy(SourceBucket.SourceObject object, SourceCopyUse<T> use) throws IOException {
+        validateFileSize(object.bytes());
+        Path staging = Files.createTempDirectory("portal-source-");
+        try {
+            Path copy = staging.resolve(safeName(object.fileName()));
+            sourceBucket.download(object, copy);
+            return use.apply(copy);
+        } finally {
+            try (Stream<Path> paths = Files.walk(staging)) { for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path); }
+        }
     }
 
     public ObjectNode previewListings(String mode, String sourceId, MultipartFile file) throws IOException {
         if (!Set.of("load", "input", "check").contains(mode)) throw error(HttpStatus.BAD_REQUEST, "Choose a JSON loading mode.");
         boolean uploaded = file != null && !file.isEmpty();
-        if (uploaded && sourceId != null && !sourceId.isBlank()) throw error(HttpStatus.BAD_REQUEST, "Choose an uploaded file or an existing file.");
-        Path source = uploaded ? null : sourcePaths(mode).get(sourceId);
-        if (!uploaded && source == null) throw error(HttpStatus.BAD_REQUEST, "Select or upload a JSON file.");
-        String name = safeName(uploaded ? file.getOriginalFilename() : source.getFileName().toString());
-        validateFileSize(uploaded ? file.getSize() : Files.size(source));
-        try (InputStream input = uploaded ? file.getInputStream() : Files.newInputStream(source)) {
-            ObjectNode metadata = listings.stage(name, input);
+        boolean existing = sourceId != null && !sourceId.isBlank();
+        if (uploaded && existing) throw error(HttpStatus.BAD_REQUEST, "Choose an uploaded file or an existing file.");
+        if (!uploaded && !existing) throw error(HttpStatus.BAD_REQUEST, "Select or upload a JSON file.");
+        if (existing) {
+            var object = sourceObject(sourceId);
+            return withSourceCopy(object, copy -> stageListings(copy.getFileName().toString(), Files.newInputStream(copy), sourceBucket.uri(object)));
+        }
+        validateFileSize(file.getSize());
+        return stageListings(safeName(file.getOriginalFilename()), file.getInputStream(), null);
+    }
+
+    private ObjectNode stageListings(String name, InputStream source, String sourceUri) throws IOException {
+        try (InputStream input = source) {
+            ObjectNode metadata = listings.stage(name, input, sourceUri);
             return listings.page(metadata.path("previewId").asText(), "all", "", 1);
         }
     }
@@ -328,13 +652,29 @@ public class QaService {
     public void removeListingPreview(String previewId) throws IOException { listings.remove(previewId); }
 
     @org.springframework.security.access.prepost.PreAuthorize("@pipelineAccess.mayRun(#mode, authentication)")
-    public synchronized ObjectNode create(String mode, String asset, String sourceId, MultipartFile file, Integer limit, boolean balanced) throws IOException {
+    public ObjectNode create(String mode, String asset, String sourceId, MultipartFile file, Integer limit, boolean balanced) throws IOException {
         return create(mode, asset, sourceId, file, limit, balanced, null, null);
     }
 
+    /**
+     * Not synchronized: a file chosen from Existing files is downloaded first, outside the service lock, so a large
+     * download never holds up other requests. The run itself is created under the lock in {@link #start}.
+     */
     @org.springframework.security.access.prepost.PreAuthorize("@pipelineAccess.mayRun(#mode, authentication)")
-    public synchronized ObjectNode create(String mode, String asset, String sourceId, MultipartFile file, Integer limit, boolean balanced, String previewId, String selectedRows) throws IOException {
+    public ObjectNode create(String mode, String asset, String sourceId, MultipartFile file, Integer limit, boolean balanced, String previewId, String selectedRows) throws IOException {
         if (!Set.of("load", "input", "check", "database").contains(mode) || !ASSETS.contains(asset)) throw error(HttpStatus.BAD_REQUEST, "Choose a valid pipeline mode and asset type.");
+        if (previewId == null && selectedRows != null) throw error(HttpStatus.BAD_REQUEST, "Preview the JSON file before selecting listings.");
+        if (limit != null && (limit < 1 || limit > 1000000)) throw error(HttpStatus.BAD_REQUEST, "Listing limit must be between 1 and 1,000,000.");
+        if (balanced && (!mode.equals("database") || limit != null)) throw error(HttpStatus.BAD_REQUEST, "Balanced sampling requires Database QA without a listing limit.");
+        boolean fromBucket = previewId == null && !mode.equals("database") && sourceId != null && !sourceId.isBlank() && (file == null || file.isEmpty());
+        if (!fromBucket) return start(mode, asset, sourceId, file, limit, balanced, previewId, selectedRows, null);
+        var object = sourceObject(sourceId);
+        synchronized (this) { if (activeId != null) throw error(HttpStatus.CONFLICT, ACTIVE_RUN); }
+        return withSourceCopy(object, copy -> start(mode, asset, null, new PathUpload(copy), limit, balanced, null, null, sourceBucket.uri(object)));
+    }
+
+    /** Creates and queues a run from an upload, a staged listing preview or a downloaded bucket copy ({@code sourceUri} records which object). */
+    private synchronized ObjectNode start(String mode, String asset, String sourceId, MultipartFile file, Integer limit, boolean balanced, String previewId, String selectedRows, String sourceUri) throws IOException {
         ArrayNode selection = null;
         if (previewId != null) {
             if (mode.equals("database") || file != null || (sourceId != null && !sourceId.isBlank())) throw error(HttpStatus.BAD_REQUEST, "Choose the previewed file or another JSON source.");
@@ -343,26 +683,18 @@ public class QaService {
                 selection = listings.validateRows(previewId, asset, selectedRows);
             }
             file = new PathUpload(listings.source(previewId));
-        } else if (selectedRows != null) throw error(HttpStatus.BAD_REQUEST, "Preview the JSON file before selecting listings.");
-        if (limit != null && (limit < 1 || limit > 1000000)) throw error(HttpStatus.BAD_REQUEST, "Listing limit must be between 1 and 1,000,000.");
-        if (balanced && (!mode.equals("database") || limit != null)) throw error(HttpStatus.BAD_REQUEST, "Balanced sampling requires Database QA without a listing limit.");
-        if (activeId != null) throw error(HttpStatus.CONFLICT, "Another QA run is active. Wait for it to finish or cancel it.");
+            sourceUri = listings.sourceUri(previewId);
+        }
+        if (activeId != null) throw error(HttpStatus.CONFLICT, ACTIVE_RUN);
         if (!Files.isRegularFile(project.resolve("main.py")) || !Files.isRegularFile(bridge)) throw error(HttpStatus.SERVICE_UNAVAILABLE, "The QA engine or bridge could not be found. Check server configuration.");
-        Path source = null;
         String name = "Database discovery";
         boolean uploaded = file != null && !file.isEmpty();
         if (mode.equals("database") && (uploaded || (sourceId != null && !sourceId.isBlank()))) throw error(HttpStatus.BAD_REQUEST, "Database QA does not accept a JSON file.");
         if (!mode.equals("database")) {
             if (uploaded && sourceId != null && !sourceId.isBlank()) throw error(HttpStatus.BAD_REQUEST, "Choose an uploaded file or an existing file.");
-            if (uploaded) {
-                name = safeName(file.getOriginalFilename());
-                validateFileSize(file.getSize());
-            } else {
-                source = sourcePaths(mode).get(sourceId);
-                if (source == null) throw error(HttpStatus.BAD_REQUEST, "Select or upload a JSON file.");
-                name = safeName(source.getFileName().toString());
-                validateFileSize(Files.size(source));
-            }
+            if (!uploaded) throw error(HttpStatus.BAD_REQUEST, "Select or upload a JSON file.");
+            name = safeName(file.getOriginalFilename());
+            validateFileSize(file.getSize());
         }
         String id = "RUN-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
         Path dir = runtime.resolve(id);
@@ -371,13 +703,16 @@ public class QaService {
         if (!mode.equals("database")) {
             Files.createDirectories(dir.resolve("input"));
             input = dir.resolve("input").resolve(name);
-            if (uploaded) { try (InputStream in = file.getInputStream()) { Files.copy(in, input); } }
-            else Files.copy(source, input);
+            try (InputStream in = file.getInputStream()) { Files.copy(in, input); }
         }
         ObjectNode run = json.createObjectNode();
         run.put("id", id).put("filename", name).put("mode", mode).put("asset", asset).put("status", "QUEUED")
                 .put("startedAt", Instant.now().toString()).put("balanced", balanced);
+        // Capture the request's identity before work moves to the pipeline executor.
+        RunVisibility.recordStarter(run);
+        ActivityLog.run(run);
         if (input != null) run.put("fileBytes", Files.size(input)).put("fileSha256", fileDigest(input));
+        if (sourceUri != null) run.put("sourceUri", sourceUri);
         if (limit != null) run.put("limit", limit);
         if (selection != null) {
             run.set("selectedRows", selection);
@@ -394,6 +729,7 @@ public class QaService {
         if (!mode.equals("load")) stages.addObject().put("id", "qa").put("label", mode.equals("input") ? "Automated JSON QA" : "Automated Database QA").put("status", "PENDING");
         stages.addObject().put("id", "reports").put("label", "CSV report generation").put("status", "PENDING");
         run.putArray("logs");
+        if (input != null && Set.of("input", "check").contains(mode)) carrySentDecisions(run, dir);
         runs.put(id, run);
         persist(run);
         activeId = id;
@@ -445,7 +781,7 @@ public class QaService {
             List<String> args;
             synchronized (this) {
                 ObjectNode run = requireRun(id);
-                if (TERMINAL.contains(run.path("status").asText())) return;
+                if (closing || TERMINAL.contains(run.path("status").asText())) return;
                 run.put("status", "RUNNING");
                 args = new ArrayList<>(List.of(python, "-u", bridge.toString(), "--project", project.toString(), "--output", runtime.resolve(id).resolve("artifacts").toString(), "--run-id", id, "--mode", run.path("mode").asText(), "--asset", run.path("asset").asText()));
                 if (input != null) args.addAll(List.of("--file", input.toString()));
@@ -455,10 +791,12 @@ public class QaService {
                 if (run.path("replaySelection").asBoolean()) args.addAll(List.of("--selection-file", runtime.resolve(id).resolve("selection.json").toString()));
                 if (run.has("inheritedIgnoreCount")) args.addAll(List.of("--accepted-findings-file", runtime.resolve(id).resolve("review/inherited-ignores.json").toString()));
                 if (resumeFrom != null) args.addAll(List.of("--resume-from", resumeFrom));
-                ProcessBuilder builder = new ProcessBuilder(args).directory(project.toFile()).redirectErrorStream(true);
-                builder.environment().put("PYTHONIOENCODING", "utf-8");
-                builder.environment().put("BARKR_ENV_OVERRIDE", "1");
-                process = builder.start();
+                if (resumeFrom == null && input != null && Set.of("check", "input").contains(run.path("mode").asText())
+                        && !run.path("startedBy").asText().isBlank()) {
+                    try { args.addAll(List.of("--sot-reuse-candidates", writeSotReuseCandidates(run).toString())); }
+                    catch (IOException unavailable) { log(run, "SOT reuse is unavailable; starting fresh validation."); }
+                }
+                process = bridgeProcess(args).start();
                 persistQuietly(run);
             }
             Process running;
@@ -470,34 +808,189 @@ public class QaService {
             }
             int exit = running.waitFor();
             synchronized (this) {
+                if (closing) return;
                 ObjectNode run = requireRun(id);
                 if (!TERMINAL.contains(run.path("status").asText()) && !recoverCompletedLoad(run, runtime.resolve(id))) fail(run, "The QA process ended without a result (exit " + exit + "). Check the execution log.");
                 else if (exit != 0 && !run.path("status").asText().equals("CANCELLED")) fail(run, run.path("error").asText("The QA process failed."));
+                notePendingLoad(run);
                 persistQuietly(run);
             }
         } catch (Exception ex) {
-            synchronized (this) { ObjectNode run = requireRun(id); if (!run.path("status").asText().equals("CANCELLED")) { fail(run, "Unable to execute QA: " + ex.getMessage()); persistQuietly(run); } }
+            synchronized (this) { if (closing) return; ObjectNode run = requireRun(id); if (!run.path("status").asText().equals("CANCELLED")) { fail(run, "Unable to execute QA: " + ex.getMessage()); persistQuietly(run); } }
         } finally {
             if (deadline != null) deadline.cancel(false);
             synchronized (this) { if (id.equals(activeId)) { activeId = null; process = null; } }
         }
     }
 
+    /** Every bridge process, runs and the database status check alike, gets the same working directory and environment. */
+    private ProcessBuilder bridgeProcess(List<String> args) {
+        ProcessBuilder builder = new ProcessBuilder(args).directory(project.toFile()).redirectErrorStream(true);
+        builder.environment().put("PYTHONIOENCODING", "utf-8");
+        builder.environment().put("BARKR_ENV_OVERRIDE", "1");
+        return builder;
+    }
+
+    static final Set<String> DATABASE_FAILURE_REASONS = Set.of("refused", "timeout", "authentication", "missing_database", "unavailable");
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(QaService.class);
+    private final Object databaseStatusLock = new Object();
+    private ObjectNode databaseStatus;
+    private long databaseStatusAt;
+    private Duration databaseReachableTtl = Duration.ofSeconds(15), databaseFailureTtl = Duration.ofSeconds(5), databaseCheckTimeout = Duration.ofSeconds(20);
+
+    /** Tests shorten the cache and the check timeout. */
+    void setDatabaseStatusTimings(Duration reachableTtl, Duration failureTtl, Duration checkTimeout) {
+        synchronized (databaseStatusLock) { databaseReachableTtl = reachableTtl; databaseFailureTtl = failureTtl; databaseCheckTimeout = checkTimeout; databaseStatus = null; }
+    }
+
+    /**
+     * Whether the database that runs use is reachable, for the Run page. It runs the bridge's read-only SELECT 1 with the
+     * run environment. One check at a time: concurrent callers wait for it and share its result, which is reused for 15 s
+     * (5 s after a failure, so "Check again" soon sees a recovered database). Never returns the host, user or password.
+     */
+    public ObjectNode databaseStatus() {
+        synchronized (databaseStatusLock) {
+            Duration ttl = databaseStatus != null && databaseStatus.path("reachable").asBoolean() ? databaseReachableTtl : databaseFailureTtl;
+            if (databaseStatus == null || System.nanoTime() - databaseStatusAt >= ttl.toNanos()) {
+                databaseStatus = checkDatabaseStatus();
+                databaseStatusAt = System.nanoTime();
+            }
+            return databaseStatus.deepCopy();
+        }
+    }
+
+    private ObjectNode checkDatabaseStatus() {
+        ObjectNode status = json.createObjectNode();
+        Process check = null;
+        try {
+            check = bridgeProcess(List.of(python, "-u", bridge.toString(), "--project", project.toString(), "--check-database")).start();
+            check.getOutputStream().close();
+            InputStream output = check.getInputStream();
+            CompletableFuture<String> text = CompletableFuture.supplyAsync(() -> readBounded(output, 65536));
+            if (!check.waitFor(databaseCheckTimeout.toMillis(), TimeUnit.MILLISECONDS)) {
+                check.descendants().forEach(ProcessHandle::destroyForcibly);
+                check.destroyForcibly();
+                return databaseFailure(status, "timeout", "The database check did not finish in time.");
+            }
+            List<String> lines = text.get(5, TimeUnit.SECONDS).lines().toList();
+            for (int index = lines.size() - 1; index >= 0; index--) {
+                String line = lines.get(index);
+                JsonNode result;
+                try { result = json.readTree(line); } catch (IOException notJson) { continue; }
+                if (result == null || !result.isObject() || !result.path("reachable").isBoolean()) continue;
+                if (result.path("reachable").asBoolean()) {
+                    String name = result.path("database").asText("").strip();
+                    if (name.isEmpty() || name.length() > 128) break;
+                    return status.put("reachable", true).put("database", name).put("checkedAt", Instant.now().toString());
+                }
+                // The bridge maps each known reason to fixed text; anything else is reported generically.
+                String reason = result.path("reason").asText("");
+                String message = result.path("message").asText("").strip();
+                if (!DATABASE_FAILURE_REASONS.contains(reason) || message.isEmpty() || message.length() > 300) break;
+                return databaseFailure(status, reason, message);
+            }
+            LOG.warn("Database status check returned no result (exit {})", check.exitValue());
+        } catch (Exception failure) {
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            if (check != null) { check.descendants().forEach(ProcessHandle::destroyForcibly); check.destroyForcibly(); }
+            LOG.warn("Database status check could not run: {}", failure.getClass().getSimpleName());
+        }
+        return databaseFailure(status, "unavailable", "The database status check could not run on the server.");
+    }
+
+    private static ObjectNode databaseFailure(ObjectNode status, String reason, String message) {
+        return status.put("reachable", false).put("reason", reason).put("message", message).put("checkedAt", Instant.now().toString());
+    }
+
+    /** Keeps the first bytes and drains the rest, so a noisy process can never block on a full pipe. */
+    private static String readBounded(InputStream input, int limit) {
+        ByteArrayOutputStream kept = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        try (input) {
+            for (int read; (read = input.read(buffer)) != -1; ) kept.write(buffer, 0, Math.min(read, Math.max(0, limit - kept.size())));
+        } catch (IOException closed) { /* The process ended or was stopped; use what was read. */ }
+        return kept.toString(StandardCharsets.UTF_8);
+    }
+
+    Path writeSotReuseCandidates(ObjectNode run) throws IOException {
+        String owner = run.path("startedBy").asText(), id = run.path("id").asText();
+        var candidates = json.createObjectNode().put("owner", owner);
+        ArrayNode ids = candidates.putArray("runs");
+        runs.values().stream().filter(previous -> !previous.path("id").asText().equals(id)
+                && previous.path("sotReusable").asBoolean(false)
+                && Set.of("PASSED", "WARNING", "FAILED").contains(previous.path("status").asText())
+                && owner.equals(previous.path("startedBy").asText())
+                && run.path("fileSha256").asText().equals(previous.path("fileSha256").asText())
+                && run.path("filename").asText().equals(previous.path("filename").asText())
+                && run.path("mode").asText().equals(previous.path("mode").asText()))
+            .sorted(Comparator.comparing((ObjectNode previous) -> previous.path("startedAt").asText()).reversed())
+            .limit(20).forEach(previous -> ids.add(previous.path("id").asText()));
+        Path directory = runtime.resolve(id), destination = directory.resolve("sot_reuse_candidates.json");
+        Path temporary = Files.createTempFile(directory, ".sot-reuse-", ".tmp");
+        try {
+            json.writeValue(temporary.toFile(), candidates);
+            Files.move(temporary, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally { Files.deleteIfExists(temporary); }
+        return destination;
+    }
+
     synchronized void accept(String id, String line) throws IOException {
         ObjectNode run = requireRun(id);
         if (TERMINAL.contains(run.path("status").asText())) return;
+        String now = Instant.now().toString();
+        run.put("lastEventAt", now);
         JsonNode event;
         try { event = json.readTree(line); } catch (Exception e) { log(run, line); return; }
         if (event == null || !event.isObject()) { log(run, line); return; }
         switch (event.path("type").asText()) {
             case "stage" -> {
                 for (JsonNode s : run.withArray("stages")) if (s.path("id").asText().equals(event.path("name").asText())) {
+                    ObjectNode stage = (ObjectNode) s;
+                    run.put("lastProgressAt", now);
+                    if (event.path("status").asText().equals("RUNNING")) {
+                        if (!s.path("status").asText().equals("RUNNING")) stage.put("startedAt", now).remove("completedAt");
+                        if (!run.path("progress").path("stage").asText().equals(s.path("id").asText()))
+                            run.putObject("progress").put("stage", s.path("id").asText()).put("updatedAt", now);
+                        run.put("lastProgressAt", now);
+                    } else if (s.path("status").asText().equals("RUNNING")) stage.put("completedAt", now);
                     ((ObjectNode) s).put("status", event.path("status").asText()).put("message", event.path("message").asText());
                     log(run, s.path("label").asText() + ": " + event.path("status").asText() + " — " + event.path("message").asText());
                 }
             }
             case "log" -> log(run, event.path("message").asText());
             case "database" -> run.put("databaseName", event.path("name").asText());
+            case "assets" -> {
+                // Records per asset type in the whole file; anything unexpected counts as unknown, so it can never look like one asset.
+                ObjectNode assets = json.createObjectNode();
+                for (var entry : event.path("counts").properties()) {
+                    boolean known = SourceBucket.ASSET_FOLDERS.containsKey(entry.getKey());
+                    String key = known ? entry.getKey() : "unknown";
+                    assets.put(key, assets.path(key).asLong() + Math.max(known ? 0 : 1, entry.getValue().asLong()));
+                }
+                run.set("fileAssets", assets);
+            }
+            case "sot_cache" -> {
+                if (event.path("ready").asBoolean(false) && Files.isRegularFile(runtime.resolve(id).resolve("artifacts/sot_reuse.json")))
+                    run.put("sotReusable", true);
+            }
+            case "progress" -> {
+                JsonNode processed = event.path("processed"), total = event.path("total");
+                String stageId = event.path("stage").asText();
+                boolean currentStage = false;
+                for (JsonNode s : run.withArray("stages"))
+                    if (s.path("id").asText().equals(stageId) && s.path("status").asText().equals("RUNNING")) currentStage = true;
+                if (!currentStage || !processed.isIntegralNumber() || !processed.canConvertToLong() || processed.asLong() < 0
+                        || (event.hasNonNull("total") && (!total.isIntegralNumber() || !total.canConvertToLong() || total.asLong() < processed.asLong()))) return;
+                ObjectNode progress = run.path("progress").isObject() ? (ObjectNode) run.path("progress")
+                        : run.putObject("progress").put("stage", stageId).put("updatedAt", now);
+                if (progress.has("processed") && processed.asLong() < progress.path("processed").asLong()) return;
+                if (!event.hasNonNull("total") && progress.has("total") && processed.asLong() > progress.path("total").asLong()) return;
+                boolean advanced = !progress.has("processed") || processed.asLong() > progress.path("processed").asLong()
+                        || (event.hasNonNull("total") && !progress.has("total"));
+                progress.put("processed", processed.asLong()).put("unit", "records");
+                if (event.hasNonNull("total")) progress.put("total", total.asLong());
+                if (advanced) { progress.put("updatedAt", now); run.put("lastProgressAt", now); }
+            }
             case "counts" -> {
                 for (String key : List.of("records", "loaded", "skipped", "failed", "processed", "not_processed")) {
                     if (event.has(key)) ((ObjectNode) run.path("counts")).put(key, event.path(key).asInt());
@@ -576,6 +1069,7 @@ public class QaService {
 
     public synchronized ObjectNode cancel(String id) {
         ObjectNode run = requireRun(id);
+        ActivityLog.run(run);
         if (TERMINAL.contains(run.path("status").asText())) throw error(HttpStatus.CONFLICT, "This run has already finished.");
         run.put("status", "CANCELLED").put("completedAt", Instant.now().toString());
         finishStages(run, "CANCELLED");
@@ -670,6 +1164,7 @@ public class QaService {
     public synchronized List<ObjectNode> reports() throws IOException {
         List<ObjectNode> result = new ArrayList<>();
         for (ObjectNode run : runs.values()) {
+            if (!RunVisibility.canView(run)) continue;
             Path artifacts = runtime.resolve(run.path("id").asText()).resolve("artifacts");
             if (!Files.isDirectory(artifacts)) continue;
             Path nativeJson = artifacts.resolve("sot_report_original_issues.json");
@@ -703,7 +1198,7 @@ public class QaService {
             }
         }
         Path old = project.resolve("reports");
-        if (Files.isDirectory(old)) try (Stream<Path> files = Files.walk(old, 12)) {
+        if (RunVisibility.canViewUnowned() && Files.isDirectory(old)) try (Stream<Path> files = Files.walk(old, 12)) {
             for (Path path : files.filter(p -> Files.isRegularFile(p) && !Files.isSymbolicLink(p) && p.toString().toLowerCase().endsWith(".csv")).toList()) {
                 if (path.toRealPath().startsWith(old.toRealPath())) result.add(report(path, "", "Existing engine report", "Database QA", "ARCHIVED", "all", true));
             }
@@ -724,13 +1219,16 @@ public class QaService {
     private ObjectNode report(Path path, String runId, String source, String type, String status, String asset, boolean legacy) throws IOException {
         String id = digest(path.toAbsolutePath().normalize().toString());
         reportPaths.put(id, path);
+        reportRuns.put(id, runId);
         String name = legacy ? path.getFileName().toString() : reportFilename(requireRun(runId), path.getFileName().toString());
         reportNames.put(id, name);
         Path evidence = path.resolveSibling("evidence.json");
         boolean hasJson = Set.of("detailed_report.csv", "database_qa.csv", "qa_findings.csv").contains(path.getFileName().toString()) && Files.isRegularFile(evidence) && !Files.isSymbolicLink(evidence);
         if (hasJson) reportJsonSources.put(id, evidence);
-        return json.createObjectNode().put("id", id).put("name", name).put("runId", runId).put("source", source).put("type", type)
+        ObjectNode item = json.createObjectNode().put("id", id).put("name", name).put("runId", runId).put("source", source).put("type", type)
                 .put("status", status).put("asset", asset).put("bytes", Files.size(path)).put("createdAt", Files.getLastModifiedTime(path).toInstant().toString()).put("legacy", legacy).put("hasJson", hasJson);
+        if (!legacy && requireRun(runId).hasNonNull("startedBy")) item.put("startedBy", requireRun(runId).path("startedBy").asText());
+        return item;
     }
 
     public Path reportPath(String id) throws IOException {
@@ -742,6 +1240,10 @@ public class QaService {
         if (!reportPaths.containsKey(id)) reports();
         Path path = reportPaths.get(id);
         if (path == null) throw error(HttpStatus.NOT_FOUND, "Report not found.");
+        // Report IDs are cached across sessions: authorize every use, including cached downloads.
+        String runId = reportRuns.get(id);
+        if (runId == null || (runId.isEmpty() && !RunVisibility.canViewUnowned())) throw error(HttpStatus.NOT_FOUND, "Report not found.");
+        if (!runId.isEmpty()) requireRun(runId);
         return path;
     }
 
@@ -761,7 +1263,17 @@ public class QaService {
         }
         ObjectNode result = json.createObjectNode();
         String requestedName = path.getFileName().toString();
-        if (!stageReportType(requestedName).isEmpty()) return stageReportPreview(path);
+        if (!stageReportType(requestedName).isEmpty()) {
+            ObjectNode stage = stageReportPreview(path);
+            String runId = reportRuns.get(id);
+            // The JSON QA CSV lists only the checks that did not pass, so a clean file gives an empty report:
+            // the run's counts say how many checks ran, so the page can tell a clean result from a missing one.
+            if (requestedName.equals("qa_findings.csv") && runId != null && !runId.isEmpty()) {
+                JsonNode counts = requireRun(runId).path("counts");
+                stage.put("onlyFindings", true).put("checks", counts.path("checks").asLong()).put("records", counts.path("records").asLong());
+            }
+            return stage;
+        }
         if (requestedName.equals("run_summary.csv")) result.put("kind", "pipeline_summary");
         if (requestedName.equals("detailed_report.csv")) result.put("kind", "detailed_report");
         Path failureSummary = path.resolveSibling("sot_failure_summary.csv");
@@ -873,6 +1385,10 @@ public class QaService {
             issues = nativeReport.columnIssues(source, finding.problematicKey(), request.path("sourceVersion").asText());
         }
         catch (IllegalArgumentException ex) { throw error(HttpStatus.CONFLICT, ex.getMessage()); }
+        ActivityLog.run(getRun(runId));
+        ActivityLog.action(request.path("ignored").asBoolean() ? "FINDINGS_IGNORED" : "FINDINGS_RESTORED");
+        ActivityLog.detail("reportId", reportId);
+        ActivityLog.detail("column", finding.problematicKey());
         issueIgnores.setColumn(runId, request.path("sourceVersion").asText(), finding.problematicKey(), issues, request.path("ignored").asBoolean());
         return preview(reportId, Math.max(0, request.path("page").asInt()), request.path("showIgnored").asBoolean());
     }
@@ -905,5 +1421,15 @@ public class QaService {
         } catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
     }
 
-    @PreDestroy public synchronized void close() { stopProcess(); executor.shutdownNow(); timer.shutdownNow(); }
+    /** Stops the bridge and waits for the run's worker, so nothing writes to runtime/ after the service is gone.
+     *  The worker records nothing about a run the shutdown interrupted: the next start marks it as stopped by the
+     *  portal, or recovers a load that completed, exactly as after a crash. The lock is released before waiting,
+     *  because the worker needs it to finish. */
+    @PreDestroy public void close() {
+        synchronized (this) { closing = true; stopProcess(); }
+        executor.shutdownNow(); timer.shutdownNow();
+        try {
+            if (!executor.awaitTermination(15, TimeUnit.SECONDS)) LOG.warn("The run worker did not stop within 15 seconds of shutdown.");
+        } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+    }
 }

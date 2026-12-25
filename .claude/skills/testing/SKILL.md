@@ -24,15 +24,16 @@ test.
 
 **3. Run Python suites from the folder CI uses.** `barkr-database-qa/tests` import
 `src.*` and each other (`from test_artwork_loader_postgres import conn`), so run them
-from `barkr-database-qa/`. Everything else runs from the repo root. There is no
-`conftest.py` or `pytest.ini`.
+from `barkr-database-qa/`. Everything else runs from the repo root. The SOT tests'
+`conftest.py` restores environment variables after each test: in-process bridge calls
+must not leave read-only `PGOPTIONS` active for the later loader integration tests.
 
 ## The suites
 
 | Suite | Command | Notes |
 |---|---|---|
 | QA engine | `cd barkr-database-qa && python -m pytest tests -q` | about 44 tests skip locally, mostly PostgreSQL ones without `ARTWORK_TEST_PORT` |
-| SOT checker + loaders | `python -m pytest sot_checker/tests pushing_data_to_db/tests -q` | offline |
+| SOT checker + loaders | `python -m pytest sot_checker/tests pushing_data_to_db/tests -q` | loader PostgreSQL tests require disposable `ARTWORK_TEST_PORT`; run both folders together to check environment isolation |
 | Portal Python bridge | `python -m pytest barkr-qa-portal/bridge -q` | runs the real engine against fixtures |
 | Container smoke script | `python -m pytest infra/container/tests -q` | fake HTTP server, no Docker |
 | Angular | `cd barkr-qa-portal/frontend && npm ci && npm test && npm run build` | `node --test tests/*.test.mjs` |

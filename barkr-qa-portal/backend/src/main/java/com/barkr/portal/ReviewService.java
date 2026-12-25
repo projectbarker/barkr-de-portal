@@ -199,6 +199,7 @@ public class ReviewService {
 
     public ObjectNode save(String id, JsonNode request) throws IOException {
         synchronized (lock(id)) {
+            ActivityLog.run(requireFinished(id));
             JsonNode requestedEdits = request.path("changes");
             if (!requestedEdits.isArray() || requestedEdits.isEmpty() || requestedEdits.size() > 5000) throw error(HttpStatus.BAD_REQUEST, "Provide between 1 and 5,000 field corrections.");
             Set<String> requestedIds = new HashSet<>();
@@ -250,6 +251,8 @@ public class ReviewService {
             tool(directory, List.of("apply", "--source", input.toString(), "--review", directory.resolve("index.json").toString(), "--corrections", specification.toString(), "--output", corrected.toString()));
             state.put("correctedFile", "revision-" + version + "/" + input.getFileName());
             atomicWrite(directory.resolve("draft.json"), state);
+            ActivityLog.detail("revision", version);
+            ActivityLog.detail("savedFields", edits.size());
             return json.createObjectNode().put("version", version).put("savedFields", edits.size()).put("savedAt", state.path("savedAt").asText());
         }
     }
@@ -290,7 +293,9 @@ public class ReviewService {
         Process process = builder.start();
         try {
             if (!process.waitFor(operationTimeoutSeconds, TimeUnit.SECONDS)) {
-                process.destroyForcibly();
+                // Wait for the stopped tool to exit, so it no longer holds operation.log or writes to the run's review folder.
+                process.descendants().forEach(ProcessHandle::destroyForcibly);
+                process.destroyForcibly().waitFor(10, TimeUnit.SECONDS);
                 String operation = arguments.get(0).equals("apply") ? "Writing the corrected JSON" : "Preparing QA review";
                 throw error(HttpStatus.REQUEST_TIMEOUT, operation + " exceeded the preparation time limit. Retry, or ask an administrator to check the review worker logs.");
             }

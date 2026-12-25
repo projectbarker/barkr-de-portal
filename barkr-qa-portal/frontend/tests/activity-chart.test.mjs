@@ -10,17 +10,21 @@ const now = new Date(2026, 11, 2, 12).getTime();
 class FixedDate extends Date { constructor(...args) { super(...(args.length ? args : [now])); } static now() { return now; } }
 class TestPortal {} class TestRouter {} class TestRoute {}
 const context = vm.createContext({inject, signal, computed, Date: FixedDate, Portal: TestPortal, Router: TestRouter, ActivatedRoute: TestRoute, ASSETS: ['all', 'card', 'watch']});
-for (const name of ['Dashboard', 'HistoryPage']) {
+for (const name of ['Dashboard', 'HistoryPage', 'ReportsPage']) {
   const original = source.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === name);
   const component = ts.factory.updateClassDeclaration(original, original.modifiers?.filter(modifier => !ts.isDecorator(modifier)), original.name, original.typeParameters, original.heritageClauses, original.members);
   const javascript = ts.transpileModule(ts.createPrinter().printNode(ts.EmitHint.Unspecified, component, source), {compilerOptions: {target: ts.ScriptTarget.ES2022, useDefineForClassFields: false}}).outputText;
   vm.runInContext(javascript + '\nglobalThis.' + name + 'Component = ' + name + ';', context);
 }
+// The shared run-outcome helper the chart and the history filter use.
+const outcomeHelper = source.statements.find(node => ts.isVariableStatement(node) && node.declarationList.declarations.some(d => d.name.getText(source) === 'runStatus'));
+vm.runInContext(ts.transpileModule(outcomeHelper.getText(source), {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText, context);
 const makeRun = (id, day, status = 'PASSED', asset = 'card') => ({id, filename: id + '.json', startedAt: new Date(2026, 11, day).toISOString(), status, asset});
 function setup(name, runs, date = '') {
   let listener;
   const navigations = [];
-  const portal = {runs: signal(runs)};
+  const portal = {runs: signal(runs), reports: signal(runs)};
+  portal.databaseQaReports = computed(() => portal.reports().filter(report => report.type === 'Database QA results'));
   const route = {queryParamMap: {subscribe(callback) { listener = callback; callback({get: () => date}); }}};
   const router = {navigate: async (...args) => navigations.push(args)};
   const injector = createEnvironmentInjector([{provide: TestPortal, useValue: portal}, {provide: TestRoute, useValue: route}, {provide: TestRouter, useValue: router}], null);
@@ -34,8 +38,20 @@ test('daily chart counts local calendar boundaries and displays a status breakdo
   const today = page.days().at(-1);
   assert.equal(today.key, '2026-12-02');
   assert.equal(today.total, 3);
-  assert.equal(today.breakdown.map(row => row.label + ':' + row.count).join(','), 'Passed:1,Failed:1,Running:1');
+  assert.equal(today.breakdown.map(row => row.label + ':' + row.count).join(','), 'Passed:1,Completed with findings:1,Running:1');
   assert.equal(page.weeklyCount(), 4);
+});
+
+test('failed runs are split into completed with findings and stopped in the chart and the history filter', () => {
+  const runs = [makeRun('findings', 2, 'FAILED'), {...makeRun('stopped', 2, 'FAILED'), error: 'Loader exited with code 1'},
+    {...makeRun('server-findings', 2, 'FAILED'), outcome: 'findings'}, makeRun('cancelled', 2, 'CANCELLED')];
+  const {page} = setup('Dashboard', runs);
+  assert.equal(page.days().at(-1).breakdown.map(row => row.label + ':' + row.count).join(','), 'Completed with findings:2,Stopped:1,Cancelled:1');
+  const history = setup('HistoryPage', runs).page;
+  assert.equal(history.statusOptions.map(option => option.label).join(','), 'All statuses,Passed,Warning,Completed with findings,Stopped,Running,Cancelled');
+  history.status.set('FINDINGS'); assert.equal(history.filtered().map(row => row.id).join(','), 'findings,server-findings');
+  history.status.set('STOPPED'); assert.equal(history.filtered().map(row => row.id).join(','), 'stopped');
+  history.status.set('FAILED'); assert.equal(history.filtered().length, 0);
 });
 
 test('chart period choices include older executions and reject unsupported ranges', () => {
@@ -69,4 +85,46 @@ test('invalid calendar query parameters cannot hide the execution history', () =
   for (const value of ['2026-02-30', '2026-13-01', 'invalid', '2026-1-02']) {
     setDate(value); assert.equal(page.exactDate(), ''); assert.equal(page.filtered().length, 1);
   }
+});
+
+test('execution history searches saved starters without attributing older runs to the viewer', () => {
+  const runs = [{...makeRun('first', 2), startedBy: 'alice@example.test'}, {...makeRun('second', 2), startedBy: 'bob@example.test'}, makeRun('legacy', 2)];
+  const {page} = setup('HistoryPage', runs);
+  page.query.set('ALICE@EXAMPLE.TEST');
+  assert.equal(page.filtered().map(row => row.id).join(','), 'first');
+  page.query.set('legacy');
+  assert.equal(page.filtered().map(row => row.id).join(','), 'legacy');
+  assert.equal(page.filtered()[0].startedBy, undefined);
+  page.query.set('viewer@example.test');
+  assert.equal(page.filtered().length, 0);
+  page.reset();
+  assert.equal(page.filtered().length, 3);
+});
+
+test('report library searches Database QA results and reset never reveals other report types', () => {
+  const reports = [
+    {id: 'owned', name: 'database_qa.csv', type: 'Database QA results', source: 'artwork.json', runId: 'RUN-ONE', startedBy: 'alice@example.test', legacy: false},
+    {id: 'older', name: 'older.csv', type: 'Database QA results', source: 'artwork.json', runId: 'RUN-OLD', legacy: false},
+    ...['QA JSON report', 'Run summary', 'JSON QA results', 'Execution failure', 'Loading results', 'Detailed findings', 'Database QA'].map((type, i) => ({id: 'excluded-' + i, name: type + '.csv', type, source: 'artwork.json', runId: 'RUN-ONE', startedBy: 'alice@example.test'}))
+  ];
+  const {page, portal} = setup('ReportsPage', reports);
+  page.query.set('ALICE@EXAMPLE.TEST');
+  assert.equal(page.filtered().map(report => report.id).join(','), 'owned');
+  page.status.set('FAILED');
+  assert.equal(page.filtered().length, 0);
+  page.reset();
+  assert.equal(page.filtered().length, 2);
+  assert.equal(portal.reports().length, 9, 'All report types remain available for run details');
+  page.query.set('viewer@example.test');
+  assert.equal(page.filtered().length, 0);
+});
+
+test('report library paginates only Database QA results', () => {
+  const reports = Array.from({length: 17}, (_, i) => ({id: 'db-' + i, name: 'db-' + i + '.csv', type: 'Database QA results', source: 'artwork.json', runId: 'RUN-' + i}));
+  reports.push(...Array.from({length: 20}, (_, i) => ({id: 'summary-' + i, name: 'summary.csv', type: 'Run summary', source: 'artwork.json', runId: 'RUN-' + i})));
+  const {page} = setup('ReportsPage', reports);
+  assert.equal(page.filtered().length, 17);
+  assert.equal(page.totalPages(), 2); assert.equal(page.pageRows().length, 15);
+  page.page.set(2); assert.equal(page.pageRows().length, 2);
+  page.reset(); assert.equal(page.page(), 1); assert.equal(page.filtered().length, 17);
 });

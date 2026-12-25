@@ -48,6 +48,27 @@ def test_yields_before_reading_the_complete_file(stream):
     assert sum(1 for _ in records) == 299
 
 
+def test_progress_streams_completed_records_without_guessing_the_total(tmp_path, monkeypatch):
+    import sot_checker.checker as checker
+    payload = json.loads((ROOT / 'sot_checker/examples/watch_valid.json').read_text())
+    source = tmp_path / 'source.json'
+    source.write_text(json.dumps(payload * 501), encoding='utf-8')
+    ticks = iter(range(0, 1000, 3))
+    monkeypatch.setattr(checker, 'monotonic', lambda: next(ticks))
+    updates = []
+    report = checker.check_sot_json(source, tmp_path / 'report.json', progress=lambda processed, total: updates.append((processed, total)))
+    assert updates == [(0, None), (250, None), (500, None), (501, 501)]
+    assert report['records'] == 501 and report['status'] == 'PASS'
+
+
+def test_invalid_trailing_json_never_reports_a_known_complete_total(tmp_path):
+    source = tmp_path / 'source.json'; source.write_text('[{"ID":"fixture"}] garbage', encoding='utf-8')
+    updates = []
+    report = check_sot_json(source, tmp_path / 'report.json', progress=lambda count, total: updates.append((count, total)))
+    assert report['status'] == 'FAIL'
+    assert all(total is None for count, total in updates)
+
+
 @pytest.mark.parametrize("bad", ['{"x":1e}', '{"x":invalid}', '1e}'])
 def test_definite_syntax_error_does_not_buffer_the_rest_of_a_large_file(stream, bad):
     text = "[" + bad + "," + json.dumps([{"x": "a" * 1000}] * 300)[1:]
@@ -138,7 +159,7 @@ def test_ignored_findings_and_coverage_spill_without_linear_memory_growth(tmp_pa
             peaks.append(tracemalloc.get_traced_memory()[1])
         finally:
             tracemalloc.stop()
-        assert report["status"] == "WARNING" and report["issues"] == []
+        assert report["status"] == "PASS" and report["issues"] == []
         assert report["records"] == count
         # The CSV datatype rule and SQL integer compatibility rule both fail.
         assert report["ignored_count"] == 2 * count

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import tempfile
 from functools import lru_cache
@@ -12,6 +13,11 @@ from pathlib import Path
 from uuid import uuid4
 
 from .loader.json_stream import iter_json_records
+
+SPILL_FILES = frozenset({"issues.jsonl", "ignored_issues.jsonl", "warnings.jsonl",
+                         "review_records.jsonl", "applied_ignores.jsonl"})
+SPILL_MARKER = ".complete.json"
+SPILL_FORMAT = "barkr-sot-spill-v1"
 
 
 class Rows(Sequence):
@@ -144,6 +150,88 @@ def write_json(path, payload):
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def mark_completed_spills(folder, report_path):
+    """Make only this check's working directory eligible for later cleanup.
+
+    This runs after both final JSON documents have been atomically published.
+    CSV/evidence consumers must finish before cleanup_completed_spills is called.
+    """
+    folder, report = Path(folder), Path(report_path)
+    if not folder.exists():
+        return
+    native = report.with_name(report.stem + "_original_issues.json")
+    stamps = {path.name: {"size": path.stat().st_size, "mtime_ns": path.stat().st_mtime_ns}
+              for path in (report, native)}
+    write_json(folder / SPILL_MARKER, {"format": SPILL_FORMAT, "owner": folder.name,
+                                      "report": report.name, "final_files": stamps})
+
+
+def cleanup_completed_spills(output, *, required_reports):
+    """Remove marked working files only after their caller finalized all reports.
+
+    Preserve uploads, final reports, unknown files and unfinished/older spools.
+    No recursive deletion or directory traversal is used. Cleanup errors become
+    log messages so a successfully generated report keeps its actual QA result.
+    """
+    problems = []
+    required_reports = tuple(required_reports)
+    if not required_reports:
+        return ["Kept SOT working files: no final report requirements were supplied."]
+    try:
+        root = Path(output).resolve(strict=True)
+        for name in required_reports:
+            path = root / name
+            if (Path(name).name != name or path.resolve() != path.absolute()
+                    or not path.is_file() or path.stat().st_size == 0):
+                return problems
+        for folder in root.glob(".sot-rows-*"):
+            if (not re.fullmatch(r"\.sot-rows-[0-9a-f]{32}", folder.name)
+                    or folder.is_symlink() or folder.resolve() != folder.absolute()
+                    or folder.parent != root or not folder.is_dir()):
+                continue
+            marker = folder / SPILL_MARKER
+            if not marker.is_file() or marker.is_symlink() or marker.stat().st_size > 8192:
+                continue
+            try:
+                metadata = json.loads(marker.read_text(encoding="utf-8"))
+                if (not isinstance(metadata, dict) or metadata.get("format") != SPILL_FORMAT
+                        or metadata.get("owner") != folder.name):
+                    continue
+                name = metadata.get("report")
+                if (not isinstance(name, str) or Path(name).name != name
+                        or name in {"", ".", ".."}):
+                    continue
+                report = root / name
+                native = report.with_name(report.stem + "_original_issues.json")
+                stamps = metadata.get("final_files")
+                if not isinstance(stamps, dict) or set(stamps) != {report.name, native.name}:
+                    continue
+                # A report replaced or truncated after validation is not proof
+                # that this directory's findings have been safely retained.
+                if any(path.resolve() != path.absolute() or not path.is_file()
+                       or stamps[path.name] != {"size": path.stat().st_size, "mtime_ns": path.stat().st_mtime_ns}
+                       for path in (report, native)):
+                    continue
+                children = list(folder.iterdir())
+                if any(path.name not in SPILL_FILES | {SPILL_MARKER} or not path.is_file()
+                       or path.is_symlink() or path.resolve().parent != folder
+                       for path in children):
+                    problems.append(f"Kept SOT working files in {folder.name}: unexpected contents.")
+                    continue
+                # Every absolute target above is checked to stay in the exact
+                # owned directory. Keep the marker until all working files go.
+                for path in children:
+                    if path.name != SPILL_MARKER:
+                        path.unlink()
+                marker.unlink()
+                folder.rmdir()
+            except (OSError, ValueError, TypeError) as exc:
+                problems.append(f"Could not clean SOT working files in {folder.name}: {type(exc).__name__}.")
+    except OSError as exc:
+        problems.append(f"Could not check SOT working files for cleanup: {type(exc).__name__}.")
+    return problems
 
 
 class NativeIssues:

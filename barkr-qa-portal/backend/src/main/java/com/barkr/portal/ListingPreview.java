@@ -22,7 +22,10 @@ final class ListingPreview {
 
     ListingPreview(ObjectMapper json, Path runtime) { this.json = json; this.root = runtime.resolve(".listing-previews"); }
 
-    ObjectNode stage(String name, InputStream source) throws IOException {
+    ObjectNode stage(String name, InputStream source) throws IOException { return stage(name, source, null); }
+
+    /** {@code sourceUri} names the Cloud Storage object a file from Existing files came from; null for uploads. */
+    ObjectNode stage(String name, InputStream source, String sourceUri) throws IOException {
         String id = UUID.randomUUID().toString();
         Path dir = root.resolve(id);
         Files.createDirectories(dir.resolve("input"));
@@ -44,10 +47,12 @@ final class ListingPreview {
             }
             if (count == 0) throw bad("The JSON file contains no listings.");
             ObjectNode metadata = json.createObjectNode().put("previewId", id).put("filename", name).put("totalRecords", count);
+            if (sourceUri != null) metadata.put("sourceUri", sourceUri);
+            RunVisibility.recordStarter(metadata);
             json.writeValue(dir.resolve("metadata.json").toFile(), metadata);
             return metadata;
         } catch (IOException | RuntimeException e) {
-            remove(id);
+            deletePreview(id);
             if (e instanceof com.fasterxml.jackson.core.JacksonException) throw bad("The JSON file could not be read. Check its syntax.");
             throw e;
         }
@@ -114,10 +119,18 @@ final class ListingPreview {
     ObjectNode metadata(String id) throws IOException {
         Path meta = directory(id).resolve("metadata.json");
         if (!Files.isRegularFile(meta)) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Listing preview is unavailable. Preview the file again.");
-        return (ObjectNode) json.readTree(meta.toFile());
+        ObjectNode metadata = (ObjectNode) json.readTree(meta.toFile());
+        if (!RunVisibility.canView(metadata)) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Listing preview is unavailable. Preview the file again.");
+        return metadata;
     }
     Path source(String id) throws IOException { return directory(id).resolve("input").resolve(metadata(id).path("filename").asText()); }
+    String sourceUri(String id) throws IOException { return metadata(id).path("sourceUri").asText(null); }
     void remove(String id) throws IOException {
+        if (!Files.isDirectory(directory(id))) return;
+        metadata(id);
+        deletePreview(id);
+    }
+    private void deletePreview(String id) throws IOException {
         Path dir = directory(id);
         if (Files.isDirectory(dir)) try (var paths = Files.walk(dir)) {
             for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);

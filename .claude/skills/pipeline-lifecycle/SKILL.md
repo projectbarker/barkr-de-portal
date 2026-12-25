@@ -17,6 +17,11 @@ rules you can break by accident.
 database QA. `sot_gate()` returns `False` on a FAIL and marks `push`/`connection` and
 `qa` as `SKIPPED`; `push_to_database()` marks `qa` `SKIPPED` and re-raises. Never let a
 later stage run "anyway" — a QA PASS on records that failed to load is a false PASS.
+Every mode that uses the database (`check`, `database`, `load`) calls `require_database()`
+first: a read-only `SELECT 1` before SOT, record discovery, the file read, or a resumed
+push/QA, so a stopped database fails in seconds. `DATABASE_CHECKS` in `qa_bridge.py` lists
+the stages it marks per mode. It is the one database contact allowed before SOT passes and
+never loads or verifies anything; `input` never connects.
 
 **2. SOT validates the whole file, selection applies afterwards.** Listing limits and
 individual row selections (`--limit`, `--listing-rows-file`) choose which records are
@@ -25,6 +30,12 @@ SOT decodes records incrementally and applies saved accepted-column decisions as
 each finding is produced. Large detail arrays are disk-backed sequences: iterate
 them or serialize with `sot_checker.streaming.write_json`, never `json.dumps` or
 `list(...)`. Native grouping uses local temporary SQLite, not the GCS FUSE mount.
+After final evidence and combined CSVs have been published, `finalize_reports()`
+removes marked `.sot-rows-*` working files. Keep this cleanup at finalization:
+passed SOT results may still contain disk-backed warnings needed downstream.
+Intermediate report writers and previews must not clean active working files.
+Original uploads, final JSON/CSVs, Ignore snapshots and resume checkpoints remain.
+Unfinished/unmarked directories stay recoverable; cleanup errors are log-only.
 
 **3. The original upload is never rewritten.** It is copied once to
 `runtime/<id>/input/<name>`. Loader input goes to `push_input/<asset>.json`; corrections
@@ -44,6 +55,9 @@ the loader calls. Keep it that way.
 marks any non-terminal run `FAILED` ("The portal stopped before this execution
 completed"), unless `recoverCompletedLoad()` can prove a load finished from its
 `evidence.json` and `run_summary.csv`. Loading is never repeated automatically.
+On shutdown, `close()` stops the bridge and waits for the run's worker, which records
+nothing about the interrupted run: that recovery alone decides how it ended, and nothing
+writes to `runtime/` after the service is gone (`ShutdownTest`).
 A user may **resume** a stopped run (`POST /api/runs/{id}/resume`, `QaService.resume()`):
 the same run continues with `--resume-from push|qa`, reusing only a passed SOT
 validation. `sot_gate()` saves that pass to `artifacts/sot_gate.json` with a fingerprint
@@ -53,14 +67,33 @@ Only `check` (at `push`, or `qa` once push PASSED) and `input` (at `qa`) resume;
 and every stage from the resume point run again. Resume deletes the stopped attempt's
 `execution_failure.csv` and `review/index.json`, and appends to `resumes[]` in `run.json`.
 
+## Reusing SOT across new runs
+
+For owned `check`/`input` runs, the backend atomically writes
+`sot_reuse_candidates.json` with the exact owner and at most 20 matching completed
+run IDs. Only runs that published `artifacts/sot_reuse.json` are indexed. Do not
+offer another owner's results, even to admins, or cancelled/incomplete executions.
+The bridge verifies current source, rules, schema, checker/bridge code and Ignore
+fingerprints, filename/mode, and every retained artifact checksum before reuse.
+SOT is whole-file, so listing limits/selections may differ and are applied afresh.
+
+The cache is a small manifest over existing final reports; never retain a second
+large findings cache. Restore reports by bounded stream-copy, not `json.loads` on
+millions of rows. Raw evidence keeps its original timestamp; the new run gets a
+new summary/checkpoint and an explicit reuse message. Passed and failed SOT
+results are eligible, but a reused failure must still block loading/QA. Loading
+and downstream QA always execute normally. Changed Ignore decisions require fresh
+validation. Bad/missing cache data falls back to real SOT checking. Old runs without
+the reuse manifest must validate once before participating.
+
 ## Modes and stages
 
 | Mode (`--mode`) | Who may run it | Stages (ids) | Database |
 |---|---|---|---|
-| `check` (portal default for Admin) | Admin | validation → sot → push → qa → reports | loads, then read-only QA |
+| `check` (portal default for Admin) | Admin | validation → sot → push → qa → reports | read-only `SELECT 1` before SOT, loads, then read-only QA |
 | `input` | Admin, QA | validation → sot → connection (SKIPPED) → qa → reports | none |
-| `database` | Admin, QA | validation → connection → qa → reports | read-only |
-| `load` | Admin | validation → push → reports | writes, no SOT or QA |
+| `database` | Admin, QA | validation → connection → qa → reports | read-only `SELECT 1` first, then read-only QA |
+| `load` | Admin | validation → push → reports | read-only `SELECT 1` before reading the file, then writes; no SOT or QA |
 
 Roles come from `PipelineAccess.mayRun()` (`input`/`database` for any signed-in role,
 everything else ADMIN), enforced with `@PreAuthorize` on `QaService.create`/`replay`.
@@ -78,7 +111,10 @@ Stage lists are built in `QaService.create()`; `load` mode is handled by
 ```
 
 with `PYTHONIOENCODING=utf-8` and `BARKR_ENV_OVERRIDE=1` (a workspace `.env`, if present,
-beats inherited variables). stdout is NDJSON, one `{"type": ...}` object per line,
+beats inherited variables). `QaService.bridgeProcess()` builds this process for runs and for
+`GET /api/database/status`, which runs `qa_bridge.py --project <engine> --check-database`:
+one JSON line, exit 0, `{reachable, database}` or `{reachable: false, reason, message}` with
+fixed messages, never connection details. stdout is NDJSON, one `{"type": ...}` object per line,
 written by `emit()`; Python `print` output is wrapped as `log` events by `LogStream`.
 
 | Event | QaService does |
@@ -86,7 +122,9 @@ written by `emit()`; Python `print` output is wrapped as `log` events by `LogStr
 | `stage` `{name, status, message}` | updates that stage, logs it |
 | `log` `{message}` | appends to run logs (passwords redacted, 1,200 lines kept) |
 | `database` `{name}` | records `databaseName` for labels |
+| `assets` `{counts}` | SOT & JSON QA, and Full pipeline once SOT passed (streamed, as SOT reads the file): records per asset type in the whole file (`unknown` for anything unsupported), saved as `fileAssets`; Send to Pending or Final_Dataset needs exactly one type |
 | `counts` | updates record/loaded/skipped/failed counters |
+| `progress` `{stage, processed, total?}` | updates stage-scoped actual record progress; total is omitted when unknown |
 | `result` `{status, counts, error?}` | final status; must be PASSED, FAILED or WARNING |
 | `error` `{message}` | fails the run |
 
@@ -97,7 +135,25 @@ process ends without a `result`, the run fails with "ended without a result (exi
 
 Statuses: `QUEUED`, `RUNNING`, then terminal `PASSED`, `WARNING` (SOT warnings only, no
 errors), `FAILED`, `CANCELLED` (`POST /api/runs/{id}/cancel` kills the process tree).
+The stored status never changes meaning. `QaService.outcome()` adds a derived `outcome` in
+`runDetails` (also used by `listRuns`): `passed`, `warning`, `cancelled`, `running`, and for
+`FAILED` either `stopped` (non-blank `error`: execution error, timeout, restart) or
+`findings` (no `error`: SOT, QA or record load failures). The UI labels them Stopped and
+Completed with findings. Resume is shown only when `resume.available`; `/resume` without a
+checkpoint still answers 409.
 Pending stages become `SKIPPED` (or the first one `FAILED`) via `finishStages()`.
+
+Live progress is separate from output activity. Stage events retain server timestamps;
+validated progress events update `progress` and `lastProgressAt` without adding log
+lines. Logs update `lastEventAt` but do not pretend that records advanced. SOT and
+loader callbacks throttle progress events; never load/count the whole file solely to
+obtain a progress percentage. Reset counters/timestamps on resume and stage change.
+Authenticated run details observe `process.isAlive()` without writing heartbeat files;
+keep worker state out of public health. The UI treats a quiet but verified live worker
+as Still running, stale status checks as delayed, and failed API refreshes as interrupted.
+Silence alone must never fail a run or be labelled a confirmed unresponsive worker.
+Run Details shows those states as a notice above the stage list, and nothing while the
+worker is simply processing; record progress sits under the running stage row.
 
 ## runtime/ layout
 
@@ -105,6 +161,8 @@ Pending stages become `SKIPPED` (or the first one `FAILED`) via `finishStages()`
 runtime/
   auth/users.json, auth/setup-token.txt      accounts (PortalUsers)
   .listing-previews/<id>/                    staged preview + listings.jsonl (ListingPreview)
+  pending/files.json                         files sent to <Asset>/Pending/ (READY or LOADED) or <Asset>/Final_Dataset/ (LOADED), and each admin's readAt (SentFiles)
+  pending/accepted/<run-id>.json             Ignore decisions a sent file's SOT pass relied on; applied by runs from that bucket file
   configuration-backups/mappings/            mapping replacements, local mode only
   RUN-XXXXXXXX/
     run.json (run.pending.json, run.json.tmp) state (RunStateStore)
@@ -140,7 +198,7 @@ checks: `python barkr-qa-portal/bridge/pipeline_reports.py barkr-qa-portal/runti
 - Ignore decisions live in `review/ignored-issues.json` (`IssueIgnoreStore`). A
   linked rerun snapshots them in `review/inherited-ignores.json` and applies those
   columns during SOT validation. Raw evidence is retained, accepted findings are
-  counted as IGNORED, and unreadable/empty input or unaccepted columns still block.
+  counted as IGNORED with INFO severity, and unreadable/empty input or unaccepted columns still block. A fully reviewed rerun passes SOT when no active findings remain; approved historical source notices are informational for that rerun. Ignored counts never inflate warnings. Independent warnings and downstream failures still affect the final result, and raw evidence remains unchanged.
 
 ## Production specifics
 

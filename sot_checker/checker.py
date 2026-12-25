@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import csv
+from time import monotonic
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -13,7 +14,7 @@ from .loader import sot_schema_verifier as verifier
 from .reporting import FailureSummary, describe_finding
 from .loader.source_policy import POLICY_PATH, load_source_policy, source_decision
 from .loader.json_stream import InvalidRoot, iter_json_records
-from .streaming import JoinedRows, MappedRows, NativeIssues, RowWriter, write_json
+from .streaming import JoinedRows, MappedRows, NativeIssues, RowWriter, mark_completed_spills, write_json
 
 WORKSPACE = Path(__file__).resolve().parents[1]
 DEFAULT_PROJECT = WORKSPACE / "barkr-database-qa"
@@ -80,7 +81,7 @@ def _structural(message):
 
 
 def check_sot_json(input_path, output_path, *, project=DEFAULT_PROJECT, database_schema=None,
-                   accepted_columns=None):
+                   accepted_columns=None, progress=None):
     """Validate every record once, applying reviewed columns before retaining rows.
 
     Rules and raw grouped evidence are unchanged. Large detail arrays are backed
@@ -108,6 +109,13 @@ def check_sot_json(input_path, output_path, *, project=DEFAULT_PROJECT, database
     applied_fields = set()
     original = NativeIssues()
     decisions = None
+    last_progress = monotonic()
+
+    def report_progress(*, complete=False):
+        nonlocal last_progress
+        if progress is not None and (complete or (report["records"] % 250 == 0 and monotonic() - last_progress >= 2)):
+            progress(report["records"], report["records"] if complete else None)
+            last_progress = monotonic()
 
     def finding(issue, index=None, record=None, identifier=None, guide=None):
         record = record or {}
@@ -125,7 +133,7 @@ def check_sot_json(input_path, output_path, *, project=DEFAULT_PROJECT, database
         row.update(describe_finding(field, key, message, record, guide, schema.name, source_policy))
         raw_failures.add(row)
         if key in accepted and not key.startswith("$"):
-            row.update(status="IGNORED", severity="WARNING")
+            row.update(status="IGNORED", severity="INFO")
             writers["ignored_issues"].append(row)
             applied_fields.add(key)
         else:
@@ -135,6 +143,8 @@ def check_sot_json(input_path, output_path, *, project=DEFAULT_PROJECT, database
     source_policy = None
     try:
         try:
+            if progress is not None:
+                progress(0, None)
             source_policy = load_source_policy()
             report["source_policy_sha256"] = _hash(POLICY_PATH)
             report["input_sha256"] = _hash(source)
@@ -152,6 +162,7 @@ def check_sot_json(input_path, output_path, *, project=DEFAULT_PROJECT, database
                         issue = verifier._issue("$record", f"Record at index {index} must be a dictionary; found {verifier._json_type_name(record)}.", f"record_index:{index}")
                         original.add(issue)
                         finding(issue, identifier=f"record_index:{index}")
+                        report_progress()
                         continue
                     native_id = str(verifier._affected_id(record, index))
                     portal_id = next((str(v) for k, v in record.items() if _key(k) == "id"), native_id)
@@ -187,6 +198,8 @@ def check_sot_json(input_path, output_path, *, project=DEFAULT_PROJECT, database
                         seen.add(signature)
                         original.add(issue)
                         finding(issue, index, record, portal_id, guide)
+                    report_progress()
+            report_progress(complete=True)
         except (OSError, UnicodeError, csv.Error, ValueError, TypeError) as exc:
             # No partial verdict may pass when a later record or delimiter is invalid.
             original.clear()
@@ -218,7 +231,7 @@ def check_sot_json(input_path, output_path, *, project=DEFAULT_PROJECT, database
         report["original_issues"] = original.save(native)
         report["failure_summary"] = failures.rows()
         report["warning_summary"] = warnings.rows()
-        report["status"] = "FAIL" if report["issues"] else "WARNING" if report["warnings"] or report["ignored_issues"] else "PASS"
+        report["status"] = "FAIL" if report["issues"] else "WARNING" if report["warnings"] else "PASS"
         # Keep raw evidence in the pre-existing report format. Accepted details
         # are only reclassified in the effective verdict and derived CSVs.
         raw = {**report, "issues": JoinedRows(report["issues"], MappedRows(report["ignored_issues"],
@@ -228,6 +241,7 @@ def check_sot_json(input_path, output_path, *, project=DEFAULT_PROJECT, database
         if report["ignored_issues"]:
             raw["status"] = "FAIL"
         write_json(output, raw)
+        mark_completed_spills(folder, output)
         if accepted_columns is not None:
             report.update(ignored_count=len(report["ignored_issues"]), ignored_groups=len(applied),
                           ignored_columns=sorted(applied_fields), applied_ignores=applied)

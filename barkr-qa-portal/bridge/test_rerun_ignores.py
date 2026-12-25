@@ -17,6 +17,8 @@ def bridge(monkeypatch):
     spec.loader.exec_module(module)
     module.events = []
     monkeypatch.setattr(module, "emit", lambda kind, **data: module.events.append({"type": kind, **data}))
+    # Full-pipeline runs check the database first; tests never open a real connection.
+    monkeypatch.setattr(module, "check_database_connection", lambda root: "fixture")
     return module
 
 
@@ -41,13 +43,16 @@ def fixture(tmp_path, bridge, mutate=None):
     return args, source, child, snapshot, native
 
 
-def test_accepted_value_finding_becomes_warning_without_changing_original_evidence(tmp_path, bridge):
+def test_accepted_value_finding_passes_without_changing_original_evidence(tmp_path, bridge):
     args, source, output, snapshot, native = fixture(tmp_path, bridge)
     original = source.read_bytes()
     report = bridge.sot_gate(args, ROOT / "barkr-database-qa", output, source, "start")
-    assert report["status"] == "WARNING"
+    assert report["status"] == "PASS"
     assert report["issues"] == [] and report["ignored_count"] == 1
     assert report["ignored_issues"][0]["status"] == "IGNORED"
+    assert report["ignored_issues"][0]["severity"] == "INFO"
+    assert report["warning_count"] == 0
+    assert any(event.get("name") == "sot" and event.get("status") == "PASSED" for event in bridge.events)
     assert json.loads((output / "sot_report.json").read_text())["status"] == "FAIL"
     assert json.loads((output / "sot_report_original_issues.json").read_text()) == native
     assert json.loads((output / "applied_ignores.json").read_text()) == [{"problematic_key": native[0]["problematic_key"], "issue": native[0]["issue"]}]
@@ -61,7 +66,7 @@ def test_ignored_column_covers_its_sot_findings_throughout_the_rerun_file(tmp_pa
     payload.append({**payload[0], "ID": "new-invalid-id"})
     source.write_text(json.dumps(payload))
     report = bridge.sot_gate(args, ROOT / "barkr-database-qa", output, source, "start")
-    assert report["status"] == "WARNING" and not report["issues"]
+    assert report["status"] == "PASS" and not report["issues"]
     assert report["ignored_count"] == 2 and report["ignored_columns"] == ["ID"]
 
 
@@ -71,7 +76,7 @@ def test_ignored_column_excludes_all_its_sot_results_from_blocking(tmp_path, bri
     rows = [dict(native_key="price", native_issue="Invalid type", record_id=id, rule_id="SOT-VALUE", status="FAIL") for id in ["old-id", "new-id"]]
     report = dict(status="FAIL", issues=rows, original_issues=[dict(problematic_key="price", issue="Invalid type", affected_ids=["old-id", "new-id"])])
     bridge.apply_accepted_findings(SimpleNamespace(accepted_findings_file=str(snapshot)), report, tmp_path)
-    assert report["status"] == "WARNING" and report["issues"] == [] and report["ignored_count"] == 2
+    assert report["status"] == "PASS" and report["issues"] == [] and report["ignored_count"] == 2
 
 
 def test_another_issue_in_the_same_record_still_blocks_the_gate(tmp_path, bridge):
@@ -81,6 +86,7 @@ def test_another_issue_in_the_same_record_still_blocks_the_gate(tmp_path, bridge
     assert bridge.sot_gate(args, ROOT / "barkr-database-qa", output, source, "start") is False
     assert bridge.events[-1]["counts"]["failed"] > 0
     assert bridge.events[-1]["counts"]["ignored"] == 1
+    assert bridge.events[-1]["counts"]["warnings"] == 0
     evidence = json.loads((output / "evidence.json").read_text())
     assert any(row["status"] == "IGNORED" for row in evidence["issues"])
     assert any(row["status"] == "FAIL" for row in evidence["issues"])
@@ -100,7 +106,7 @@ def test_qa_accepted_column_covers_other_sot_rules_for_that_column(tmp_path, bri
         report = check_sot_json(source, tmp_path / "structure.json")
         snapshot.write_text(json.dumps(report["original_issues"]))
     report = bridge.sot_gate(args, ROOT / "barkr-database-qa", output, source, "start")
-    assert report["status"] == "WARNING" and report["issues"] == []
+    assert report["status"] == "PASS" and report["issues"] == []
     assert report["ignored_count"] == (1 if kind == "changed-message" else 2)
 
 
@@ -134,7 +140,7 @@ def test_reviewed_sot_report_allows_loading_then_database_qa_only_when_accepted(
     calls = []
     config = SimpleNamespace(host="fixture-host", port=55432, dbname="fixture_only", user="fixture", password="fixture-only")
     monkeypatch.setattr(database, "load_config", lambda root: config)
-    def load(asset, path):
+    def load(asset, path, *, result_callback=None):
         assert "brand" not in json.loads(path.read_text())[0]
         calls.append("load")
         return 1 if outcome == "load-failure" else 0
@@ -164,18 +170,19 @@ def test_reviewed_sot_report_allows_loading_then_database_qa_only_when_accepted(
             assert calls == [] and bridge.events[-1]["status"] == "FAILED"
         else:
             assert calls == ["load", "connect", dict(readonly=True, autocommit=False), "verify"]
-            assert bridge.events[-1]["status"] == ("FAILED" if outcome == "qa-failure" else "WARNING")
+            assert bridge.events[-1]["status"] == ("FAILED" if outcome == "qa-failure" else "PASSED")
             assert bridge.events[-1]["counts"]["ignored"] == 1
-            assert any(event.get("name") == "sot" and event.get("status") == "WARNING" for event in bridge.events)
+            assert any(event.get("name") == "sot" and event.get("status") == "PASSED" for event in bridge.events)
     assert source.read_bytes() == original
 
 
-def test_accepted_findings_do_not_turn_a_rerun_into_an_unqualified_pass(tmp_path, bridge, monkeypatch):
+@pytest.mark.parametrize("qa_status, expected", [("PASS", "PASSED"), ("WARNING", "WARNING"), ("FAIL", "FAILED")])
+def test_accepted_findings_keep_the_independent_qa_result_and_remain_recorded_as_ignored(tmp_path, bridge, monkeypatch, qa_status, expected):
     args, source, output, snapshot, native = fixture(tmp_path, bridge)
     from src import file_qa_engine, qa_engine
     import review_tools
     monkeypatch.setattr(file_qa_engine, "run_file_qa", lambda *args: SimpleNamespace(validator_errors=[], checks_executed=1, issues=[], validators_run=[]))
-    monkeypatch.setattr(qa_engine, "build_summary", lambda *args: dict(status="PASS", checks_executed=1, passed=1, failed=0, warnings=0))
+    monkeypatch.setattr(qa_engine, "build_summary", lambda *args: dict(status=qa_status, checks_executed=1, passed=int(qa_status == "PASS"), failed=int(qa_status == "FAIL"), warnings=int(qa_status == "WARNING")))
     monkeypatch.setattr(review_tools, "file_check_records", lambda *args: [])
     args.project = str(ROOT / "barkr-database-qa")
     args.output = str(output)
@@ -186,8 +193,9 @@ def test_accepted_findings_do_not_turn_a_rerun_into_an_unqualified_pass(tmp_path
     for name in ("QA_SOURCE_MODE", "PGCONNECT_TIMEOUT", "PGOPTIONS"):
         monkeypatch.setenv(name, "")
     bridge.run(args)
-    assert bridge.events[-1]["status"] == "WARNING"
-    assert bridge.events[-1]["counts"]["failed"] == 0
+    assert bridge.events[-1]["status"] == expected
+    assert bridge.events[-1]["counts"]["failed"] == int(qa_status == "FAIL")
+    assert bridge.events[-1]["counts"]["warnings"] == int(qa_status == "WARNING")
     assert bridge.events[-1]["counts"]["ignored"] == 1
     assert any(event.get("name") == "qa" and event.get("status") == "RUNNING" for event in bridge.events)
     import csv
@@ -200,6 +208,22 @@ def test_corrupt_acceptance_snapshot_fails_closed(tmp_path, bridge):
     snapshot.write_text('{"invalid":true}')
     with pytest.raises(ValueError, match="accepted-findings"):
         bridge.sot_gate(args, ROOT / "barkr-database-qa", output, source, "start")
+
+
+@pytest.mark.parametrize("reviewed", [False, True])
+def test_unrelated_sot_warnings_remain_visible_even_on_a_reviewed_rerun(bridge, reviewed):
+    report = {"issues": [], "ignored_count": int(reviewed),
+              "warnings": [{"rule_id": "SOT-OTHER", "status": "WARNING", "severity": "WARNING"}],
+              "warning_summary": []}
+    bridge.finish_sot_verdict(report)
+    assert report["status"] == "WARNING" and report["warning_count"] == 1
+    assert report["warnings"][0]["status"] == "WARNING"
+
+
+def test_source_notices_without_an_ignore_review_still_warn(bridge):
+    report = {"issues": [], "ignored_count": 0, "warnings": [{"rule_id": "SOT-SOURCE-LEGACY", "status": "WARNING"}]}
+    bridge.finish_sot_verdict(report)
+    assert report["status"] == "WARNING" and report["warning_count"] == 1
 
 
 def test_large_rerun_applies_ignores_before_postprocessing_and_keeps_resume(tmp_path, bridge, monkeypatch):
@@ -221,7 +245,7 @@ def test_large_rerun_applies_ignores_before_postprocessing_and_keeps_resume(tmp_
 
     monkeypatch.setattr(bridge, "apply_accepted_findings", already_classified)
     report = bridge.sot_gate(args, ROOT / "barkr-database-qa", output, source, "start")
-    assert report["status"] == "WARNING" and report["ignored_columns"] == ["ID"]
+    assert report["status"] == "PASS" and report["ignored_columns"] == ["ID"]
     with (output / "sot_ignored.csv").open(encoding="utf-8-sig", newline="") as handle:
         assert sum(1 for row in csv.DictReader(handle) if row["status"] == "IGNORED") == 350
     raw = json.loads((output / "sot_report_original_issues.json").read_text())
@@ -259,3 +283,80 @@ def test_large_mixed_ignored_and_active_findings_keep_complete_failure_evidence(
     assert sum(row["status"] == "FAIL" for row in rows) == 2
     assert bridge.events[-1]["counts"]["ignored"] == 200
     assert bridge.events[-1]["counts"]["failed"] == 2
+    assert not list(output.glob(".sot-rows-*"))
+
+
+@pytest.mark.parametrize("outcome", ["complete", "qa-error", "report-error"])
+def test_working_files_are_cleaned_only_after_pipeline_reports_finish(tmp_path, bridge, monkeypatch, outcome):
+    import csv
+    from src import file_qa_engine, qa_engine
+    import review_tools
+    import pipeline_reports
+
+    args, source, output, snapshot, native = fixture(tmp_path, bridge)
+    template = json.loads(source.read_text())[0]
+    # Exercise all growing arrays: ignored findings, warnings and coverage.
+    source.write_text(json.dumps([{**template, "ID": f"invalid-id-{i}", "source_name": "Hindman"}
+                                 for i in range(150)]))
+    before, decisions = source.read_bytes(), snapshot.read_bytes()
+    execution = SimpleNamespace(validator_errors=[], checks_executed=1, issues=[], validators_run=[])
+
+    def check(*values):
+        assert list(output.glob(".sot-rows-*")), "Working files removed before downstream QA"
+        if outcome == "qa-error":
+            raise OSError("fixture QA stopped")
+        return execution
+
+    monkeypatch.setattr(file_qa_engine, "run_file_qa", check)
+    monkeypatch.setattr(qa_engine, "build_summary", lambda *values: dict(status="PASS", checks_executed=1, passed=1, failed=0, warnings=0))
+    monkeypatch.setattr(review_tools, "file_check_records", lambda *values: [])
+    finalize = pipeline_reports.consolidate_reports
+    if outcome == "report-error":
+        def interrupted(*values):
+            raise OSError("fixture report interrupted")
+        monkeypatch.setattr(pipeline_reports, "consolidate_reports", interrupted)
+    args.project, args.output, args.file = str(ROOT / "barkr-database-qa"), str(output), str(source)
+    args.limit, args.balanced = 5, False
+    monkeypatch.chdir(tmp_path)
+    for name in ("QA_SOURCE_MODE", "PGCONNECT_TIMEOUT", "PGOPTIONS"):
+        monkeypatch.setenv(name, "")
+
+    if outcome == "qa-error":
+        # main() must publish the execution failure before cleaning SOT files.
+        monkeypatch.setattr(bridge.sys, "argv", [str(bridge.__file__), "--project", args.project,
+            "--output", args.output, "--file", args.file, "--mode", "input", "--asset", "watch",
+            "--run-id", args.run_id, "--limit", "5", "--accepted-findings-file", str(snapshot)])
+        with monkeypatch.context() as streams:
+            streams.setattr(bridge.sys, "stdout", bridge.sys.stdout)
+            streams.setattr(bridge.sys, "stderr", bridge.sys.stderr)
+            assert bridge.main() == 1
+        assert (output / "execution_failure.csv").is_file()
+    elif outcome == "report-error":
+        with pytest.raises(OSError, match="fixture report interrupted"):
+            bridge.run(args)
+        assert list(output.glob(".sot-rows-*"))
+        # Once the interrupted report is safely regenerated, cleanup can retry.
+        monkeypatch.setattr(pipeline_reports, "consolidate_reports", finalize)
+        bridge.finalize_reports(output, {"status": "PASSED"})
+    else:
+        bridge.run(args)
+        assert bridge.events[-1]["status"] == "PASSED"
+        assert bridge.events[-1]["counts"]["warnings"] == 0
+        evidence = json.loads((output / "evidence.json").read_text())
+        assert len(evidence["sot_report"]["warnings"]) == 150
+        assert all(row["status"] == row["severity"] == "INFO" for row in evidence["sot_report"]["warnings"])
+        assert evidence["sot_report"]["ignored_count"] == 150
+        with (output / "run_summary.csv").open(encoding="utf-8-sig", newline="") as handle:
+            summary = next(csv.DictReader(handle))
+        assert summary["status"] == summary["sot_status"] == "PASSED"
+        assert summary["detail_errors"] == summary["detail_warnings"] == "0"
+        assert summary["detail_ignored"] == summary["detail_info"] == "150"
+    assert not list(output.glob(".sot-rows-*"))
+    assert source.read_bytes() == before and snapshot.read_bytes() == decisions
+    assert json.loads((output / "applied_ignores.json").read_text())
+    assert json.loads((output / "sot_gate.json").read_text())["report"]["ignored_count"] == 150
+    with (output / "sot_ignored.csv").open(encoding="utf-8-sig", newline="") as handle:
+        assert sum(1 for _ in csv.DictReader(handle)) == 150
+    assert (output / "run_summary.csv").stat().st_size > 0
+    assert (output / "detailed_report.csv").stat().st_size > 0
+    assert bridge.resume_sot_result(args, output, source)["ignored_count"] == 150

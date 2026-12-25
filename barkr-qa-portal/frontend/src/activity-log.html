@@ -1,0 +1,34 @@
+<div class="page-heading"><div><h1>Activity Log</h1><p>User actions across pipeline runs, QA review, and account management.</p></div></div>
+@if (!p.isAdmin()) {
+  <section class="panel empty"><span class="empty-icon"><ui-icon name="shield"/></span><h2>Administrator access required</h2><p>The activity log is available to administrators.</p><a class="button secondary" routerLink="/">Open Dashboard</a></section>
+} @else {
+  <section class="panel activity-panel">
+    <div class="activity-filters">
+      <label>User<input aria-label="Filter activity by user" placeholder="Search username or email" [(ngModel)]="user" (ngModelChange)="queueLoad()" maxlength="64"/></label>
+      <label>Action<ui-select aria-label="Filter activity by action" [(ngModel)]="action" (ngModelChange)="load()" [options]="actionOptions()"/></label>
+      <label>Run ID<input aria-label="Filter activity by run ID" placeholder="RUN-…" [(ngModel)]="runId" (ngModelChange)="queueLoad()" maxlength="80"/></label>
+      <label>From<input type="date" aria-label="Activity from date" [(ngModel)]="from" (ngModelChange)="load()"/></label>
+      <label>To<input type="date" aria-label="Activity to date" [(ngModel)]="to" (ngModelChange)="load()"/></label>
+    </div>
+    <div class="activity-toolbar"><span>{{data()?.total || 0 | number}} {{data()?.total === 1 ? 'activity' : 'activities'}}</span><div class="inline"><button class="text-link" type="button" (click)="reset()">Reset filters</button><button class="button secondary small" type="button" [disabled]="loading()" (click)="load(data()?.page || 1)"><ui-icon name="refresh"/> Refresh</button></div></div>
+    <p class="activity-help">Recorded from this update onward. Succeeded means the action was accepted; open the execution to check its pipeline result.</p>
+    @if (error()) {<div class="activity-error" role="alert">{{error()}} <button class="text-link" type="button" (click)="load()">Retry</button></div>}
+    @if (data()?.warning) {<div class="activity-warning" role="alert">{{data()!.warning}}</div>}
+    @if (loading()) {<div class="activity-loading" role="status"><span class="spinner"></span> Loading activity…</div>}
+    @if (data(); as result) {
+      @if (result.rows.length) {
+        <div class="table-scroll"><table class="activity-table"><thead><tr><th>Time</th><th>User / role</th><th>Action</th><th>File / account / run</th><th>Details</th><th>Outcome</th></tr></thead><tbody>
+          @for (event of result.rows; track event.id) {
+            <tr><td>{{event.at | date:'MMM d, y'}}<small class="activity-subtext">{{event.at | date:'h:mm:ss a'}}</small></td>
+              <td [title]="event.user"><strong>{{event.user ? p.userLabel(event.user) : 'Not signed in'}}</strong><small class="activity-subtext">{{event.role || '—'}}</small></td>
+              <td>{{actionLabels()[event.action] || event.action}}</td>
+              <td class="activity-target">{{event.filename || event.details.targetUser || event.target || '—'}}@if (event.runId) {<a class="run-link" [routerLink]="['/runs', event.runId]">{{event.runId}}</a>}</td>
+              <td class="activity-details">{{details(event)}}</td>
+              <td><span class="badge" [class.passed]="event.outcome === 'SUCCEEDED'" [class.failed]="event.outcome === 'FAILED'" [class.warning]="event.outcome === 'DENIED'"><span class="status-dot"></span>{{outcome(event)}}</span></td></tr>
+          }
+        </tbody></table></div>
+      } @else if (!loading()) {<div class="empty"><span class="empty-icon"><ui-icon name="history"/></span><h3>No activity found</h3><p>New actions will appear here. Adjust your filters or refresh the log.</p></div>}
+      <div class="pagination"><span>Showing {{result.total ? (result.page - 1) * result.pageSize + 1 : 0}}–{{Math.min(result.page * result.pageSize, result.total)}} of {{result.total}}</span><div><button class="button secondary small" [disabled]="loading() || result.page <= 1" (click)="load(result.page - 1)">Previous</button><span>{{result.page}} / {{result.pages}}</span><button class="button secondary small" [disabled]="loading() || result.page >= result.pages" (click)="load(result.page + 1)">Next</button></div></div>
+    }
+  </section>
+}

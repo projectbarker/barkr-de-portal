@@ -99,10 +99,11 @@ def test_null_artwork_fields_reach_automated_db_qa_unchanged(artwork, monkeypatc
     bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
     events, received = [], []
     monkeypatch.setattr(bridge, 'emit', lambda kind, **data: events.append({'type': kind, **data}))
+    monkeypatch.setattr(bridge, 'check_database_connection', lambda root: 'test')  # Pre-flight probe; covered in test_qa_bridge.py.
     conn = SimpleNamespace(info=SimpleNamespace(dbname='test'), set_session=lambda **s: None, rollback=lambda: None, close=lambda: None)
     monkeypatch.setattr(database, 'load_config', lambda *a: SimpleNamespace(dbname='test', host='offline', port=5432, user='test', password=''))
     loaded = []
-    monkeypatch.setattr(general_loader_script, 'run_loader', lambda asset, path: loaded.extend(json.loads(path.read_text())) or 0)
+    monkeypatch.setattr(general_loader_script, 'run_loader', lambda asset, path, **kwargs: loaded.extend(json.loads(path.read_text())) or 0)
     monkeypatch.setattr(database, 'connect', lambda *a: conn)
     def verify(conn, batches):
         received.extend(batches[0].records)

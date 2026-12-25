@@ -29,6 +29,81 @@ class QaServiceTest {
         return new QaService(new ObjectMapper(), project.toString(), temporary.resolve("runtime").toString(), temporary.resolve("bridge.py").toString(), "python", 30, 1024);
     }
 
+    @ParameterizedTest @ValueSource(strings = {"input", "check", "load", "database"})
+    void runStarterIsCapturedFromTheSessionAndSurvivesReload(String mode) throws Exception {
+        var previous = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        String id;
+        try (var close = new ServiceCloser(service())) {
+            var context = org.springframework.security.core.context.SecurityContextHolder.createEmptyContext();
+            context.setAuthentication(org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated(
+                    "operator@example.test", null, List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ADMIN"))));
+            org.springframework.security.core.context.SecurityContextHolder.setContext(context);
+            try {
+                var upload = new MockMultipartFile("file", "watch.json", "application/json", "[]".getBytes());
+                var run = close.value.create(mode, "watch", null, mode.equals("database") ? null : upload, null, false);
+                id = run.path("id").asText();
+                assertEquals("operator@example.test", run.path("startedBy").asText());
+            } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
+            awaitIdle(close.value);
+            assertEquals("operator@example.test", close.value.listRuns().get(0).path("startedBy").asText());
+            var saved = new ObjectMapper().readTree(temporary.resolve("runtime").resolve(id).resolve("run.json").toFile());
+            assertEquals("operator@example.test", saved.path("startedBy").asText());
+        }
+        try (var reloaded = new ServiceCloser(service())) {
+            assertEquals("operator@example.test", reloaded.value.runDetails(id).path("startedBy").asText());
+        }
+    }
+
+    @Test void rerunRecordsTheCurrentOperatorInsteadOfCopyingTheParentStarter() throws Exception {
+        var previous = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        try (var close = new ServiceCloser(service())) {
+            var context = org.springframework.security.core.context.SecurityContextHolder.createEmptyContext();
+            org.springframework.security.core.context.SecurityContextHolder.setContext(context);
+            try {
+                context.setAuthentication(org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated("first@example.test", null, List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ADMIN"))));
+                var upload = new MockMultipartFile("file", "watch.json", "application/json", "[]".getBytes());
+                var first = close.value.create("input", "watch", null, upload, null, false);
+                awaitIdle(close.value);
+                context.setAuthentication(org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated("second@example.test", null, List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ADMIN"))));
+                var rerun = close.value.replay(first.path("id").asText(), null, 0);
+                assertEquals("second@example.test", rerun.path("startedBy").asText());
+                assertEquals(first.path("id").asText(), rerun.path("parentRunId").asText());
+                assertEquals("first@example.test", close.value.getRun(first.path("id").asText()).path("startedBy").asText());
+                awaitIdle(close.value);
+            } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void anUnrecordedStarterIsNeverReplacedWithAnAnonymousOrCurrentViewer(boolean anonymous) throws Exception {
+        var previous = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        String id;
+        try (var close = new ServiceCloser(service())) {
+            var context = org.springframework.security.core.context.SecurityContextHolder.createEmptyContext();
+            if (anonymous) context.setAuthentication(new org.springframework.security.authentication.AnonymousAuthenticationToken(
+                    "test", "anonymousUser", List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ANONYMOUS"))));
+            org.springframework.security.core.context.SecurityContextHolder.setContext(context);
+            try {
+                var run = close.value.create("database", "watch", null, null, null, false);
+                id = run.path("id").asText();
+                assertFalse(run.has("startedBy"));
+            } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
+            awaitIdle(close.value);
+        }
+        var viewer = org.springframework.security.core.context.SecurityContextHolder.createEmptyContext();
+        viewer.setAuthentication(org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated("viewer@example.test", null, List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ADMIN"))));
+        org.springframework.security.core.context.SecurityContextHolder.setContext(viewer);
+        try (var reloaded = new ServiceCloser(service())) {
+            assertFalse(reloaded.value.getRun(id).has("startedBy"));
+            assertFalse(reloaded.value.listRuns().get(0).has("startedBy"));
+        } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
+    }
+
+    private static void awaitIdle(QaService qa) throws Exception {
+        for (int attempt = 0; attempt < 300 && qa.health().path("runActive").asBoolean(); attempt++) Thread.sleep(100);
+        assertFalse(qa.health().path("runActive").asBoolean(), "The fixture bridge must finish before closing the test workspace");
+    }
+
     @ParameterizedTest @ValueSource(strings = {"load", "check", "input"})
     void selectedUploadKeepsTheOriginalAndPersistsOnlyRequestedSourceRows(String mode) throws Exception {
         try (var close = new ServiceCloser(service())) {
@@ -132,6 +207,43 @@ class QaServiceTest {
             assertEquals("First line\nsecond line, with comma", preview.path("rows").get(0).get(1).asText());
             assertThrows(ResponseStatusException.class, () -> qa.reportPath("../../.env"));
         }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void reportLibraryUsesTheRunStarterForEveryReportAndLeavesUnrecordedOwnersEmpty(boolean nativeSot) throws Exception {
+        for (String id : List.of("RUN-OWNED", "RUN-OLDER")) {
+            Path dir = temporary.resolve("runtime").resolve(id);
+            Files.createDirectories(dir.resolve("artifacts"));
+            var run = new ObjectMapper().createObjectNode().put("id", id).put("filename", "artwork.json")
+                    .put("mode", "input").put("asset", "artwork").put("status", "PASSED");
+            run.putArray("stages"); run.putArray("logs");
+            if (id.equals("RUN-OWNED")) run.put("startedBy", "operator@example.test");
+            Files.writeString(dir.resolve("run.json"), run.toString());
+            Files.writeString(dir.resolve("artifacts/detailed_report.csv"), "status,message\nPASS,Verified\n");
+            if (id.equals("RUN-OWNED")) {
+                Files.writeString(dir.resolve("artifacts/run_summary.csv"), "status,records\nPASSED,5\n");
+                if (nativeSot) {
+                    Files.writeString(dir.resolve("artifacts/sot_report_original_issues.json"), "[]");
+                    for (String name : List.of("database_qa.csv", "qa_findings.csv", "execution_failure.csv"))
+                        Files.writeString(dir.resolve("artifacts").resolve(name), "status,message\nPASS,Verified\n");
+                }
+            }
+        }
+        var previous = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        var viewer = org.springframework.security.core.context.SecurityContextHolder.createEmptyContext();
+        viewer.setAuthentication(org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated("viewer@example.test", null, List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ADMIN"))));
+        org.springframework.security.core.context.SecurityContextHolder.setContext(viewer);
+        try (var close = new ServiceCloser(service())) {
+            // Even a legacy filename resembling a portal report must not inherit that run's user.
+            Files.writeString(temporary.resolve("engine/reports/RUN-OWNED_sot_report.csv"), "status\nPASS\n");
+            var reports = close.value.reports();
+            var owned = reports.stream().filter(r -> r.path("runId").asText().equals("RUN-OWNED")).toList();
+            assertEquals(nativeSot ? 5 : 2, owned.size());
+            for (var report : owned) assertEquals("operator@example.test", report.path("startedBy").asText());
+            var unknown = reports.stream().filter(r -> !r.path("runId").asText().equals("RUN-OWNED")).toList();
+            assertEquals(2, unknown.size());
+            for (var report : unknown) assertFalse(report.has("startedBy"));
+        } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
     }
 
     @Test void recoversInterruptedRunAndSkipsDownstreamStages() throws Exception {
@@ -359,6 +471,8 @@ class QaServiceTest {
             assertEquals("failed-9", actual.path("rows").get(9).get(1).asText());
             assertEquals("PASS", actual.path("rows").get(10).get(0).asText());
             assertEquals("passed-0", actual.path("rows").get(10).get(1).asText());
+            // Only the JSON QA CSV leaves out the checks that passed, so only its preview says how many ran.
+            assertEquals(stageName.equals("qa_findings.csv"), actual.path("onlyFindings").asBoolean());
             assertArrayEquals(csvBefore, Files.readAllBytes(qa.reportPath(reportId)));
             if (stageName.equals("execution_failure.csv")) assertFalse(stage.path("hasJson").asBoolean());
             else {
@@ -368,6 +482,26 @@ class QaServiceTest {
         }
         assertArrayEquals(csvBefore, Files.readAllBytes(stagePath));
         assertArrayEquals(jsonBefore, Files.readAllBytes(evidence));
+    }
+
+    @Test void aCleanJsonQaReportSaysHowManyChecksRanAndPassed() throws Exception {
+        Path dir = temporary.resolve("runtime/RUN-CLEANQA"), artifacts = dir.resolve("artifacts");
+        Files.createDirectories(artifacts);
+        Files.writeString(dir.resolve("run.json"), "{\"id\":\"RUN-CLEANQA\",\"filename\":\"artwork.json\",\"mode\":\"input\",\"asset\":\"artwork\",\"status\":\"PASSED\",\"counts\":{\"records\":5,\"checks\":410,\"passed\":410,\"failed\":0},\"stages\":[],\"logs\":[]}");
+        Files.writeString(artifacts.resolve("sot_report_original_issues.json"), "[]");
+        // The bridge writes only the checks that did not pass, so a clean file leaves the header alone.
+        Files.writeString(artifacts.resolve("qa_findings.csv"), "qa_run_id,table_name,record_id,column_name,rule_id,rule_name,category,severity,status,actual_value,expected_value,message\n");
+        try (var close = new ServiceCloser(service())) {
+            QaService qa = close.value;
+            var report = qa.reports().stream().filter(r -> r.path("type").asText().equals("JSON QA results")).findFirst().orElseThrow();
+            var preview = qa.preview(report.path("id").asText());
+            assertEquals("stage_findings", preview.path("kind").asText());
+            assertEquals(0, preview.path("totalRows").asInt());
+            assertEquals(0, preview.path("findings").asInt());
+            assertTrue(preview.path("onlyFindings").asBoolean());
+            assertEquals(410, preview.path("checks").asLong());
+            assertEquals(5, preview.path("records").asLong());
+        }
     }
 
     @Test void databaseReportsUseStoredDatabaseAndActualCheckedCount() throws Exception {
@@ -449,6 +583,10 @@ class QaServiceTest {
 
     @Test void resumesAStoppedRunInPlaceFromTheStageThatStoppedAndKeepsItsSotResult() throws Exception {
         Path dir = stoppedRun("RUN-STOP", "check", "FAILED", "FAILED", "Database connection is not ready.", true);
+        var previousState = (com.fasterxml.jackson.databind.node.ObjectNode) new ObjectMapper().readTree(dir.resolve("run.json").toFile());
+        previousState.put("lastProgressAt", "2026-12-21T12:12:00Z").put("lastEventAt", "2026-12-21T12:12:01Z");
+        previousState.putObject("progress").put("stage", "push").put("processed", 4).put("total", 5);
+        new ObjectMapper().writeValue(dir.resolve("run.json").toFile(), previousState);
         try (var close = new ServiceCloser(service(ECHO_BRIDGE))) {
             QaService qa = close.value;
             var details = qa.runDetails("RUN-STOP");
@@ -460,6 +598,7 @@ class QaServiceTest {
             var resumed = qa.resume("RUN-STOP");
             assertEquals("RUN-STOP", resumed.path("id").asText());
             assertEquals("QUEUED", resumed.path("status").asText());
+            assertFalse(resumed.has("progress")); assertFalse(resumed.has("lastProgressAt")); assertFalse(resumed.has("lastEventAt"));
             assertFalse(resumed.has("error"));
             assertFalse(resumed.has("completedAt"));
             assertEquals(List.of("PENDING", "WARNING", "PENDING", "PENDING", "PENDING"), stageStatuses(resumed));
@@ -532,6 +671,312 @@ class QaServiceTest {
             assertTrue(qa.getRun("RUN-FINDINGS").path("logs").toString().contains("--resume-from qa"));
             assertEquals(1, qa.listRuns().size());
         }
+    }
+
+    @Test void existingFilesComeFromTheSourceBucketAndOnlyAdminsMayUseThem() throws Exception {
+        var previous = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        String records = "[{\"ID\":\"a1\",\"asset_type\":\"Artwork\",\"artwork_title\":\"Dusk\"}]";
+        try (var fake = new FakeSourceBucket(); var close = new ServiceCloser(service())) {
+            fake.add("Artwork/Final_Dataset/sot_adjusted_artwork_remapped.json", records, 17).add("Benchmarks/Final_Dataset/other.json", "[]", 2);
+            QaService qa = close.value;
+            qa.setSourceBucket(fake.client(false));
+            try {
+                signIn("analyst@example.test", "ROLE_QA");
+                assertTrue(qa.sources("input").isEmpty(), "The shared catalog has no owner, so QA users never see it");
+                var denied = assertThrows(ResponseStatusException.class, () -> qa.create("input", "all", "any-id", null, null, false));
+                assertEquals(HttpStatus.BAD_REQUEST, denied.getStatusCode());
+                assertTrue(fake.requests.isEmpty(), "QA requests never reach the bucket");
+
+                signIn("operator@example.test", "ROLE_ADMIN");
+                var files = qa.sources("check");
+                assertEquals(1, files.size(), "Only <Asset>/Final_Dataset files of known asset types");
+                var file = files.get(0);
+                String uri = "gs://example-data/Artwork/Final_Dataset/sot_adjusted_artwork_remapped.json";
+                assertEquals("sot_adjusted_artwork_remapped.json", file.path("name").asText());
+                assertEquals("artwork", file.path("asset").asText());
+                assertEquals(uri, file.path("uri").asText());
+                assertEquals(records.length(), file.path("bytes").asLong());
+
+                var preview = qa.previewListings("input", file.path("id").asText(), null);
+                assertEquals(1, preview.path("totalRecords").asInt());
+                assertEquals(uri, preview.path("sourceUri").asText());
+
+                var run = qa.create("input", "all", file.path("id").asText(), null, null, false);
+                assertEquals(uri, run.path("sourceUri").asText());
+                assertEquals("sot_adjusted_artwork_remapped.json", run.path("filename").asText());
+                assertEquals(records, Files.readString(temporary.resolve("runtime").resolve(run.path("id").asText()).resolve("input/sot_adjusted_artwork_remapped.json")),
+                        "The run keeps its own unchanged copy of the bucket file");
+                assertEquals(records.length(), run.path("fileBytes").asLong());
+                awaitIdle(qa);
+
+                var selected = qa.create("input", "all", null, null, null, false, preview.path("previewId").asText(), "[1]");
+                assertEquals(uri, selected.path("sourceUri").asText(), "A listing preview carries the bucket source into the run");
+                awaitIdle(qa);
+
+                fake.items.clear();
+                var removed = assertThrows(ResponseStatusException.class, () -> qa.create("input", "all", file.path("id").asText(), null, null, false));
+                assertTrue(removed.getReason().contains("unavailable"), removed.getReason());
+            } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
+        }
+    }
+
+    /**
+     * Stands in for qa_bridge.py: SOT fails for a record marked "bad" and otherwise passes with warnings, the file's
+     * asset types are reported as the real bridge does, and Full pipeline and Load only runs load every selected record
+     * unless one is marked "offline", which stops the push as an unreachable database would. Load only checks no SOT.
+     */
+    private static final String PENDING_BRIDGE = String.join("\n",
+            "import collections, json, sys",
+            "args = sys.argv; mode = args[args.index('--mode') + 1]",
+            "records = json.load(open(args[args.index('--file') + 1], encoding='utf-8'))",
+            "def emit(**event): print(json.dumps(event), flush=True)",
+            "emit(type='stage', name='validation', status='PASSED', message='JSON source selected')",
+            "if mode != 'load' and any(r.get('bad') for r in records):",
+            "    emit(type='stage', name='sot', status='FAILED', message='1 SOT findings')",
+            "    emit(type='result', status='FAILED', counts={'records': len(records), 'checks': 1, 'passed': 0, 'failed': 1, 'warnings': 0}); sys.exit(0)",
+            "if mode != 'load':",
+            "    emit(type='stage', name='sot', status='WARNING', message='2 warnings')",
+            "    emit(type='assets', counts=collections.Counter(str(r.get('asset_type', '')).lower() or 'unknown' for r in records))",
+            "if mode in ('check', 'load') and any(r.get('offline') for r in records):",
+            "    emit(type='stage', name='push', status='FAILED', message='connection refused')",
+            "    emit(type='result', status='FAILED', error='Database loading failed', counts={'records': len(records), 'checks': 1, 'passed': 0, 'failed': 0, 'warnings': 2}); sys.exit(0)",
+            "if mode in ('check', 'load'): emit(type='stage', name='push', status='PASSED', message='loaded')",
+            "if mode != 'load': emit(type='stage', name='qa', status='PASSED', message='checked')",
+            "emit(type='stage', name='reports', status='PASSED', message='written')",
+            "emit(type='result', status='PASSED' if mode == 'load' else 'WARNING', counts={'records': len(records), 'checks': 1, 'passed': 1, 'failed': 0, 'warnings': 2})");
+
+    @Test void aPassedFileGoesToItsAssetPendingFolderNotifiesAdminsAndIsMarkedLoadedOnceLoaded() throws Exception {
+        var previous = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        String artwork = "[{\"ID\":\"a1\",\"asset_type\":\"Artwork\"},{\"ID\":\"a2\",\"asset_type\":\"Artwork\"}]";
+        try (var fake = new FakeSourceBucket(); var close = new ServiceCloser(service(PENDING_BRIDGE))) {
+            QaService qa = close.value;
+            qa.setSourceBucket(fake.client(false));
+            try {
+                signIn("analyst@example.test", "ROLE_QA");
+                String first = qa.create("input", "all", null, new MockMultipartFile("file", "artworks.json", "application/json", artwork.getBytes()), null, false).path("id").asText();
+                awaitIdle(qa);
+                var offer = qa.runDetails(first).path("sendOffer");
+                assertTrue(offer.path("available").asBoolean(), offer.toString());
+                assertEquals("Pending", offer.path("target").asText(), "SOT & JSON QA loads nothing, so the file waits in Pending");
+                assertEquals("gs://example-data/Artwork/Pending/", offer.path("folder").asText());
+
+                var sent = qa.sendToPending(first);
+                String uri = "gs://example-data/Artwork/Pending/artworks.json";
+                assertEquals(uri, sent.path("pending").path("uri").asText());
+                assertEquals("analyst@example.test", sent.path("pending").path("sentBy").asText());
+                assertEquals("WARNING", sent.path("pending").path("sotStatus").asText(), "SOT warnings do not block, as for loading");
+                assertEquals(2, sent.path("pending").path("records").asInt());
+                assertFalse(sent.has("sendOffer"), "A sent file is not offered again");
+                assertEquals(artwork, new String(fake.item("Artwork/Pending/artworks.json").orElseThrow().body()), "The run's unchanged copy is sent");
+                var again = assertThrows(ResponseStatusException.class, () -> qa.sendToPending(first));
+                assertEquals(HttpStatus.CONFLICT, again.getStatusCode());
+
+                // The same name from another run is kept beside the first, never over it.
+                String second = qa.create("input", "artwork", null, new MockMultipartFile("file", "artworks.json", "application/json", artwork.getBytes()), null, false).path("id").asText();
+                awaitIdle(qa);
+                assertEquals("gs://example-data/Artwork/Pending/artworks_" + second + ".json", qa.sendToPending(second).path("pending").path("uri").asText());
+
+                String mixed = qa.create("input", "all", null, new MockMultipartFile("file", "mixed.json", "application/json",
+                        "[{\"ID\":\"a\",\"asset_type\":\"Artwork\"},{\"ID\":\"w\",\"asset_type\":\"Watch\"}]".getBytes()), null, false).path("id").asText();
+                awaitIdle(qa);
+                var split = qa.runDetails(mixed).path("sendOffer");
+                assertFalse(split.path("available").asBoolean());
+                assertTrue(split.path("reason").asText().contains("artwork, watch"), split.toString());
+                assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class, () -> qa.sendToPending(mixed)).getStatusCode());
+
+                String failed = qa.create("input", "all", null, new MockMultipartFile("file", "bad.json", "application/json",
+                        "[{\"ID\":\"b\",\"asset_type\":\"Artwork\",\"bad\":true}]".getBytes()), null, false).path("id").asText();
+                awaitIdle(qa);
+                assertFalse(qa.runDetails(failed).has("sendOffer"), "A file that failed SOT is never offered");
+                assertThrows(ResponseStatusException.class, () -> qa.sendToPending(failed));
+                assertEquals(HttpStatus.FORBIDDEN, assertThrows(ResponseStatusException.class, qa::pendingNotices).getStatusCode());
+
+                signIn("operator@example.test", "ROLE_ADMIN");
+                var notices = qa.pendingNotices();
+                assertEquals(2, notices.path("unread").asInt());
+                assertEquals(List.of(second, first), List.of(notices.path("items").get(0).path("runId").asText(), notices.path("items").get(1).path("runId").asText()), "Newest first");
+                assertEquals(0, qa.markPendingNoticesRead().path("unread").asInt());
+                assertEquals(2, qa.pendingNotices().path("items").size(), "Reading the notices does not take files off the ready list");
+
+                var pending = qa.sources("check", "pending");
+                assertEquals(List.of("artworks.json", "artworks_" + second + ".json"), List.of(pending.get(0).path("name").asText(), pending.get(1).path("name").asText()));
+                assertEquals("READY", pending.get(0).path("sent").path("status").asText());
+                assertEquals("analyst@example.test", pending.get(0).path("sent").path("sentBy").asText());
+                assertTrue(pending.get(0).path("id").asText().startsWith(QaService.PENDING_SOURCE));
+                assertTrue(qa.sources("check", "final").isEmpty(), "Final_Dataset is listed separately");
+
+                // A partial load leaves the file ready; loading the whole file takes it off the list.
+                var partial = qa.create("check", "artwork", pending.get(1).path("id").asText(), null, 1, false);
+                awaitIdle(qa);
+                assertEquals("gs://example-data/Artwork/Pending/artworks_" + second + ".json", partial.path("sourceUri").asText());
+                var load = qa.create("check", "artwork", pending.get(0).path("id").asText(), null, null, false);
+                assertEquals(uri, load.path("sourceUri").asText());
+                awaitIdle(qa);
+                var ready = qa.pendingNotices().path("items");
+                assertEquals(1, ready.size());
+                assertEquals(second, ready.get(0).path("runId").asText());
+                var loaded = qa.sources("check", "pending").get(0).path("sent");
+                assertEquals("LOADED", loaded.path("status").asText());
+                assertEquals(load.path("id").asText(), loaded.path("loadedRunId").asText());
+                assertEquals("operator@example.test", loaded.path("loadedBy").asText());
+                assertTrue(fake.item("Artwork/Pending/artworks.json").isPresent(), "A loaded file stays in Pending");
+
+                // The partial load is not offered anywhere: the file is already in Pending, still to push.
+                var partialOffer = qa.runDetails(partial.path("id").asText()).path("sendOffer");
+                assertFalse(partialOffer.path("available").asBoolean(), partialOffer.toString());
+                assertEquals("Pending", partialOffer.path("target").asText());
+                // The run that loaded every record offers the file to Final_Dataset, with the files already in the database.
+                String loadId = load.path("id").asText();
+                var toFinal = qa.runDetails(loadId).path("sendOffer");
+                assertEquals("Final_Dataset", toFinal.path("target").asText(), toFinal.toString());
+                assertEquals("gs://example-data/Artwork/Final_Dataset/", toFinal.path("folder").asText());
+                assertTrue(toFinal.path("fromPending").asBoolean());
+                var finalCopy = qa.sendToFinalDataset(loadId).path("finalDataset");
+                assertEquals("gs://example-data/Artwork/Final_Dataset/artworks.json", finalCopy.path("uri").asText());
+                assertEquals("LOADED", finalCopy.path("status").asText());
+                assertEquals(artwork, new String(fake.item("Artwork/Final_Dataset/artworks.json").orElseThrow().body()));
+                assertTrue(fake.item("Artwork/Pending/artworks.json").isPresent(), "The Pending copy stays; the portal never deletes");
+                assertEquals(loadId, qa.sources("check", "final").get(0).path("sent").path("runId").asText());
+                assertEquals(1, qa.pendingNotices().path("items").size(), "Final_Dataset files never reach the admins' ready list");
+            } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
+        }
+    }
+
+    @Test void aRunThatLoadedEveryRecordOffersFinalDatasetAndOneThatDidNotOffersPending() throws Exception {
+        var previous = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        String watches = "[{\"ID\":\"w1\",\"asset_type\":\"Watch\"},{\"ID\":\"w2\",\"asset_type\":\"watch\"}]";
+        try (var fake = new FakeSourceBucket(); var close = new ServiceCloser(service(PENDING_BRIDGE))) {
+            QaService qa = close.value;
+            qa.setSourceBucket(fake.client(false));
+            try {
+                signIn("operator@example.test", "ROLE_ADMIN");
+                String loaded = qa.create("check", "all", null, new MockMultipartFile("file", "watches.json", "application/json", watches.getBytes()), null, false).path("id").asText();
+                awaitIdle(qa);
+                var offer = qa.runDetails(loaded).path("sendOffer");
+                assertTrue(offer.path("available").asBoolean(), offer.toString());
+                assertEquals("Final_Dataset", offer.path("target").asText(), "Every record is in the database");
+                assertEquals("gs://example-data/Watch/Final_Dataset/", offer.path("folder").asText());
+                assertFalse(offer.has("fromPending"));
+                assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class, () -> qa.sendToPending(loaded)).getStatusCode(), "Pending is for files still to push");
+                var sent = qa.sendToFinalDataset(loaded).path("finalDataset");
+                assertEquals("gs://example-data/Watch/Final_Dataset/watches.json", sent.path("uri").asText());
+                assertEquals("LOADED", sent.path("status").asText());
+                assertEquals(loaded, sent.path("loadedRunId").asText());
+                assertEquals(2, sent.path("records").asInt());
+                assertFalse(sent.has("sotRunId"), "This run checked SOT itself");
+                assertEquals(watches, new String(fake.item("Watch/Final_Dataset/watches.json").orElseThrow().body()), "The run's unchanged copy is sent");
+                assertTrue(fake.item("Watch/Pending/watches.json").isEmpty(), "Nothing goes to Pending");
+                assertEquals(0, qa.pendingNotices().path("items").size(), "Admins are not asked to push a file that is already loaded");
+                assertEquals(0, qa.pendingNotices().path("unread").asInt());
+                assertFalse(qa.runDetails(loaded).has("sendOffer"), "A sent file is not offered again");
+                assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class, () -> qa.sendToFinalDataset(loaded)).getStatusCode());
+
+                // A run of a Final_Dataset file is not offered anywhere: the file is already there.
+                String fromFinal = qa.create("check", "watch", qa.sources("check", "final").get(0).path("id").asText(), null, null, false).path("id").asText();
+                awaitIdle(qa);
+                var there = qa.runDetails(fromFinal).path("sendOffer");
+                assertFalse(there.path("available").asBoolean(), there.toString());
+                assertTrue(there.path("reason").asText().contains("Final_Dataset"), there.toString());
+
+                // SOT passed but the push stopped: the file waits in Pending for an admin.
+                String stopped = qa.create("check", "all", null, new MockMultipartFile("file", "offline.json", "application/json",
+                        "[{\"ID\":\"w3\",\"asset_type\":\"Watch\",\"offline\":true}]".getBytes()), null, false).path("id").asText();
+                awaitIdle(qa);
+                assertEquals("FAILED", qa.getRun(stopped).path("status").asText());
+                var waiting = qa.runDetails(stopped).path("sendOffer");
+                assertTrue(waiting.path("available").asBoolean(), waiting.toString());
+                assertEquals("Pending", waiting.path("target").asText());
+                assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class, () -> qa.sendToFinalDataset(stopped)).getStatusCode());
+                assertEquals("READY", qa.sendToPending(stopped).path("pending").path("status").asText());
+                assertEquals(1, qa.pendingNotices().path("unread").asInt());
+
+                // A listing limit loads part of the file, so it goes to Pending; a Load only run of that Pending file loads the rest.
+                String limited = qa.create("check", "all", null, new MockMultipartFile("file", "limited.json", "application/json", watches.getBytes()), 1, false).path("id").asText();
+                awaitIdle(qa);
+                assertEquals("Pending", qa.runDetails(limited).path("sendOffer").path("target").asText());
+                qa.sendToPending(limited);
+                String limitedSource = qa.sources("load", "pending").stream().filter(source -> source.path("name").asText().equals("limited.json")).findFirst().orElseThrow().path("id").asText();
+                String loadOnly = qa.create("load", "watch", limitedSource, null, null, false).path("id").asText();
+                awaitIdle(qa);
+                var finish = qa.runDetails(loadOnly).path("sendOffer");
+                assertEquals("Final_Dataset", finish.path("target").asText(), finish.toString());
+                assertTrue(finish.path("fromPending").asBoolean());
+                var finalEntry = qa.sendToFinalDataset(loadOnly).path("finalDataset");
+                assertEquals("gs://example-data/Watch/Final_Dataset/limited.json", finalEntry.path("uri").asText());
+                assertEquals(limited, finalEntry.path("sotRunId").asText(), "Load only relies on the SOT check of the run that sent the file to Pending");
+                assertEquals("WARNING", finalEntry.path("sotStatus").asText());
+                assertEquals(2, finalEntry.path("records").asInt());
+                assertTrue(fake.item("Watch/Pending/limited.json").isPresent(), "The Pending copy stays");
+                assertEquals("LOADED", qa.sources("load", "pending").stream().filter(source -> source.path("name").asText().equals("limited.json"))
+                        .findFirst().orElseThrow().path("sent").path("status").asText());
+
+                // Load only checks no SOT rules, so an upload is never offered, and neither is a Pending file whose bytes changed.
+                String upload = qa.create("load", "all", null, new MockMultipartFile("file", "load.json", "application/json", watches.getBytes()), null, false).path("id").asText();
+                awaitIdle(qa);
+                assertFalse(qa.runDetails(upload).has("sendOffer"));
+                String later = qa.create("check", "all", null, new MockMultipartFile("file", "later.json", "application/json", watches.getBytes()), 1, false).path("id").asText();
+                awaitIdle(qa);
+                qa.sendToPending(later);
+                fake.items.removeIf(item -> item.name().equals("Watch/Pending/later.json"));
+                fake.add("Watch/Pending/later.json", "[{\"ID\":\"w9\",\"asset_type\":\"Watch\"}]", 4242);
+                String changedSource = qa.sources("load", "pending").stream().filter(source -> source.path("name").asText().equals("later.json")).findFirst().orElseThrow().path("id").asText();
+                String changed = qa.create("load", "watch", changedSource, null, null, false).path("id").asText();
+                awaitIdle(qa);
+                var refused = qa.runDetails(changed).path("sendOffer");
+                assertFalse(refused.path("available").asBoolean(), refused.toString());
+                assertTrue(refused.path("reason").asText().contains("changed since " + later), refused.toString());
+                assertTrue(qa.pendingNotices().path("items").findValuesAsText("runId").contains(later), "Other bytes do not mark the sent file as loaded");
+                assertTrue(qa.getRun(changed).path("logs").toString().contains("not marked as loaded"), qa.getRun(changed).path("logs").toString());
+            } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
+        }
+    }
+
+    @Test void aLoadOnlyRunOfAPendingFileTakesItsSotResultAndAcceptedFindingsToFinalDataset() throws Exception {
+        var previous = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        String jets = "[{\"ID\":\"j1\",\"asset_type\":\"Jet\"}]";
+        byte[] bytes = jets.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String sha = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+        // As a SOT & JSON QA run leaves a file that passed SOT only through 3 accepted finding groups: in Pending, with its decisions.
+        Path pending = temporary.resolve("runtime/pending");
+        Files.createDirectories(pending.resolve("accepted"));
+        Files.writeString(pending.resolve("accepted/RUN-SENDER1.json"), "{\"ignored\":[]}");
+        Files.writeString(pending.resolve("files.json"), new ObjectMapper().writeValueAsString(java.util.Map.of("format", 1, "readAt", java.util.Map.of(),
+                "entries", List.of(java.util.Map.ofEntries(java.util.Map.entry("uri", "gs://example-data/Jet/Pending/jets.json"), java.util.Map.entry("name", "jets.json"),
+                        java.util.Map.entry("asset", "jet"), java.util.Map.entry("bytes", bytes.length), java.util.Map.entry("generation", 5), java.util.Map.entry("records", 1),
+                        java.util.Map.entry("runId", "RUN-SENDER1"), java.util.Map.entry("fileSha256", sha), java.util.Map.entry("sentBy", "analyst@example.test"),
+                        java.util.Map.entry("sentAt", "2026-12-24T10:00:00Z"), java.util.Map.entry("sotStatus", "PASSED"), java.util.Map.entry("status", "READY"),
+                        java.util.Map.entry("acceptedFindings", java.util.Map.of("groups", 3, "runId", "RUN-SENDER1")))))));
+        try (var fake = new FakeSourceBucket(); var close = new ServiceCloser(service(PENDING_BRIDGE))) {
+            fake.add("Jet/Pending/jets.json", jets, 5);
+            QaService qa = close.value;
+            qa.setSourceBucket(fake.client(false));
+            try {
+                signIn("operator@example.test", "ROLE_ADMIN");
+                String load = qa.create("load", "jet", qa.sources("load", "pending").get(0).path("id").asText(), null, null, false).path("id").asText();
+                awaitIdle(qa);
+                var sent = qa.sendToFinalDataset(load).path("finalDataset");
+                assertEquals("gs://example-data/Jet/Final_Dataset/jets.json", sent.path("uri").asText());
+                assertEquals("RUN-SENDER1", sent.path("sotRunId").asText());
+                assertEquals("PASSED", sent.path("sotStatus").asText());
+                assertEquals(3, sent.path("acceptedFindings").path("groups").asInt());
+                assertEquals("RUN-SENDER1", sent.path("acceptedFindings").path("runId").asText(), "The decisions saved when the file went to Pending");
+
+                // A Full pipeline run of the Final_Dataset copy passes SOT with the same decisions.
+                String again = qa.create("check", "jet", qa.sources("check", "final").get(0).path("id").asText(), null, null, false).path("id").asText();
+                awaitIdle(qa);
+                var run = qa.getRun(again);
+                assertEquals(3, run.path("inheritedIgnoreCount").asInt(), run.path("logs").toString());
+                assertTrue(Files.isRegularFile(temporary.resolve("runtime").resolve(again).resolve("review/inherited-ignores.json")));
+                assertTrue(run.path("logs").toString().contains("QA accepted on RUN-SENDER1, which this file passed SOT with when it was sent to Final_Dataset"), run.path("logs").toString());
+            } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
+        }
+    }
+
+    private static void signIn(String username, String role) {
+        var context = org.springframework.security.core.context.SecurityContextHolder.createEmptyContext();
+        context.setAuthentication(org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated(
+                username, null, List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority(role))));
+        org.springframework.security.core.context.SecurityContextHolder.setContext(context);
     }
 
     private static class ServiceCloser implements AutoCloseable {

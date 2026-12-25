@@ -13,7 +13,6 @@
       <div><label for="new-user-role">Role</label><ui-select inputId="new-user-role" name="role" aria-label="New user role" [(ngModel)]="role" [options]="roles"/></div>
       <button type="submit" class="button secondary" [disabled]="busy() || !username.trim() || password.length < 12"><ui-icon name="plus"/>Add user</button>
     </fieldset>
-    <p class="account-help">Admin: all workflows and settings. QA: SOT, JSON QA, database QA, and report review.</p>
   </form>
   @if (error()) {<div class="settings-error" role="alert">{{error()}}</div>}
   @if (notice()) {<div class="settings-notice" role="status">{{notice()}}</div>}

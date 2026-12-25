@@ -15,7 +15,7 @@ function lift(name) {
 }
 class TestPortal {}
 class TestRouter {}
-const context = vm.createContext({inject, signal, computed, Portal: TestPortal, Router: TestRouter});
+const context = vm.createContext({inject, signal, computed, URLSearchParams, Portal: TestPortal, Router: TestRouter, isActive: run => ['QUEUED', 'RUNNING'].includes(run.status)});
 vm.runInContext(lift('RunMonitor') + '\n' + lift('Portal').replace('class Portal', 'class PortalService') + '\nglobalThis.Monitor = RunMonitor; globalThis.PortalService = PortalService;', context);
 
 const stopped = {id: 'RUN-1', mode: 'check', status: 'FAILED', error: 'Database connection is not ready.', startedAt: '2026-12-21T11:57:05Z', completedAt: '2026-12-21T12:13:54Z',
@@ -42,12 +42,13 @@ test('resume continues the stopped run in place; rerun from start opens the new 
   assert.equal(monitor.busy(), '');
 });
 
-test('an unavailable resume, another active run or a QA user cannot start anything, and the reason is shown', async () => {
+test('without a checkpoint only a rerun from the start is offered; another active run or a QA user cannot start anything', async () => {
   const old = {...stopped, resume: {available: false, reason: 'This run has no reusable SOT result. Rerun it from the start.'}};
   const blocked = setup();
   await blocked.monitor.start(old, 'resume');
   assert.deepEqual(blocked.requests, []);
-  assert.equal(blocked.monitor.actionHelp(old), old.resume.reason);
+  assert.equal(blocked.monitor.actionHelp(old), 'Rerun from start begins a new run of the same source and scope from the first stage.');
+  assert.doesNotMatch(blocked.monitor.actionHelp(old), /reusable SOT result/, 'the missing-checkpoint reason is not shown');
   assert.equal(blocked.monitor.canStart(old), true, 'rerun from start is still available');
 
   const busy = setup({active: {id: 'RUN-9', status: 'RUNNING'}});
@@ -128,4 +129,104 @@ test('a resumed run does not count the time it spent stopped', () => {
     resumes: [{at: '2026-12-21T12:00:00Z', stage: 'push', previousStatus: 'FAILED', previousCompletedAt: '2026-12-21T10:10:00Z'}]};
   assert.equal(duration(run), '15m 0s');
   assert.equal(duration({...run, resumes: undefined}), '125m 0s');
+});
+
+test('User columns show the name before the email domain and retain the missing-user label', () => {
+  const label = username => context.PortalService.prototype.userLabel.call(null, username);
+  assert.equal(label('kunduri@barkr.ai'), 'kunduri');
+  assert.equal(label('merrisa@barkr.ai'), 'merrisa');
+  assert.equal(label('alice@example.test'), 'alice');
+  assert.equal(label('operator'), 'operator');
+  for (const username of [undefined, null, '', '   ']) assert.equal(label(username), 'Not recorded');
+});
+
+test('refresh clears run and report views that are no longer returned for the signed-in user', async () => {
+  const user = {username: 'alice@example.test', role: 'QA'};
+  const own = {...stopped, id: 'RUN-OWN'}, foreign = {...stopped, id: 'RUN-FOREIGN'};
+  const report = {id: 'report-own', runId: own.id};
+  for (const accessible of [false, true]) {
+    const opened = [];
+    const portal = {user: signal(user), isAdmin: () => false, online: signal(false), connectionError: signal(''), engine: signal(false), maxUploadMB: signal(0),
+      runs: signal([foreign, own]), reports: signal([]), loaded: signal(false),
+      selected: signal(accessible ? own : foreign), preview: signal({report: accessible ? report : {id: 'report-foreign'}}),
+      api: async path => ({'/health': {engineAvailable: true, bridgeAvailable: true}, '/runs': [own], '/reports': [report], '/auth/session': {user, csrfToken: 'fixture'}}[path]),
+      openRun: async id => opened.push(id)};
+    await context.PortalService.prototype.refresh.call(portal);
+    assert.equal(portal.online(), true);
+    assert.equal(portal.loaded(), true);
+    assert.equal(portal.selected()?.id, accessible ? own.id : undefined);
+    assert.equal(portal.preview()?.report.id, accessible ? report.id : undefined);
+    assert.deepEqual(opened, accessible ? [own.id] : []);
+  }
+});
+
+test('successful sign-in opens Dashboard before loading the new user session', async () => {
+  for (const username of ['ajay@barkr.ai', 'reviewer@barkr.ai']) {
+    const events = [];
+    const portal = {loadSession: async () => events.push('session'),
+      api: async (url, options) => { assert.equal(url, '/auth/login'); assert.equal(options.method, 'POST'); assert.equal(options.body.get('username'), username); events.push('login'); },
+      router: {navigateByUrl: async (url, options) => { assert.equal(url, '/'); assert.equal(options.replaceUrl, true); events.push('dashboard'); }}};
+    await context.PortalService.prototype.signIn.call(portal, username, 'fixture-password');
+    assert.deepEqual(events, ['session', 'login', 'dashboard', 'session']);
+  }
+});
+
+test('a rejected sign-in stays on the login screen without navigation', async () => {
+  let navigated = false, sessions = 0;
+  const portal = {loadSession: async () => sessions++, api: async () => { throw new Error('Incorrect username or password.'); },
+    router: {navigateByUrl: async () => { navigated = true; }}};
+  await assert.rejects(context.PortalService.prototype.signIn.call(portal, 'ajay@barkr.ai', 'wrong'), /Incorrect username or password/);
+  assert.equal(navigated, false); assert.equal(sessions, 1);
+});
+
+test('a failed run without an execution error explains that its checks or loading found problems', () => {
+  const {monitor} = setup();
+  assert.match(monitor.findingsMessage({...stopped, error: undefined, mode: 'check'}), /checks finished and found problems.*QA Review/);
+  assert.match(monitor.findingsMessage({...stopped, error: undefined, mode: 'database'}), /checks finished and found problems/);
+  assert.match(monitor.findingsMessage({...stopped, error: undefined, mode: 'load'}), /some records were not loaded/);
+});
+
+test('a passed SOT & JSON QA run sends its file to Pending once, and a refusal is shown, not hidden', async () => {
+  const passed = {...stopped, id: 'RUN-SOT', mode: 'input', status: 'WARNING', error: undefined, resume: undefined,
+    stages: [{id: 'sot', label: 'SOT validation', status: 'WARNING'}], sendOffer: {available: true, target: 'Pending', asset: 'artwork', folder: 'gs://b/Artwork/Pending/'}};
+  let release;
+  const sent = {...passed, sendOffer: undefined, pending: {uri: 'gs://b/Artwork/Pending/lots.json', sentBy: 'analyst'}};
+  const {monitor, portal, requests} = setup({respond: () => new Promise(resolve => { release = () => resolve(sent); })});
+  assert.equal(monitor.sotWarnings(passed), true);
+  const first = monitor.send(passed, 'Pending');
+  assert.equal(monitor.sending(), true);
+  await monitor.send(passed, 'Pending');
+  assert.deepEqual(requests, [['/runs/RUN-SOT/pending', 'POST']], 'A second click while sending sends nothing');
+  release(); await first;
+  assert.equal(portal.selected().pending.uri, 'gs://b/Artwork/Pending/lots.json');
+  assert.equal(monitor.sending(), false);
+
+  const refused = setup({respond: () => { throw new Error('The file holds artwork, watch records, and each Pending folder holds one asset type.'); }});
+  await refused.monitor.send(passed, 'Pending');
+  assert.match(refused.notices[0], /each Pending folder holds one asset type/);
+  assert.equal(refused.monitor.sending(), false);
+
+  // A run that loaded every record sends its file to Final_Dataset, through its own endpoint.
+  const loaded = setup({respond: () => ({...passed, sendOffer: undefined, finalDataset: {uri: 'gs://b/Artwork/Final_Dataset/lots.json'}})});
+  await loaded.monitor.send({...passed, mode: 'check'}, 'Final_Dataset');
+  assert.deepEqual(loaded.requests, [['/runs/RUN-SOT/final-dataset', 'POST']]);
+  assert.equal(loaded.portal.selected().finalDataset.uri, 'gs://b/Artwork/Final_Dataset/lots.json');
+});
+
+test('the sent note says whether admins were asked to push the file, or which run loaded it, and what QA accepted', () => {
+  const {monitor, portal} = setup();
+  portal.userLabel = name => name.split('@')[0];
+  const run = {...stopped, id: 'RUN-SENT'};
+  const sent = {uri: 'gs://b/Watch/Pending/w.json', sentBy: 'analyst@example.test', sentAt: '2026-12-24T20:13:00Z', runId: 'RUN-SENT'};
+  assert.match(monitor.sentNote(run, {...sent, status: 'READY'}), /^Sent by analyst on Dec 2[45], .+\. The admins were notified\.$/);
+  assert.match(monitor.sentNote(run, {...sent, status: 'LOADED', loadedRunId: 'RUN-SENT'}), /This run loaded every record, so the admins were not asked to push it\.$/);
+  assert.match(monitor.sentNote(run, {...sent, status: 'LOADED', loadedRunId: 'RUN-LATER', loadedAt: '2026-12-25T09:00:00Z'}), /Loaded by RUN-LATER on Dec 2[45], /);
+  assert.match(monitor.sentNote(run, {...sent, status: 'READY', acceptedFindings: {groups: 7, runId: 'RUN-SENT'}}), /The 7 SOT finding groups QA accepted go with it\.$/);
+  assert.match(monitor.sentNote(run, {...sent, status: 'READY', acceptedFindings: {groups: 1, runId: 'RUN-SENT'}}), /The 1 SOT finding group QA accepted goes with it\.$/);
+  assert.equal(monitor.sentTitle({...sent, status: 'READY'}), 'In Pending, ready to push to the database');
+  // Final_Dataset: this run loaded every record, after its own SOT check or the one recorded when the file went to Pending.
+  const final = {...sent, uri: 'gs://b/Watch/Final_Dataset/w.json', status: 'LOADED', loadedRunId: 'RUN-SENT'};
+  assert.equal(monitor.sentTitle(final), 'In Final_Dataset, loaded to the database');
+  assert.match(monitor.sentNote(run, final), /^Sent by analyst on Dec 2[45], .+\. This run loaded every record\.$/);
+  assert.match(monitor.sentNote(run, {...final, sotRunId: 'RUN-SOT'}), /This run loaded every record of the file that passed SOT in RUN-SOT\.$/);
 });
