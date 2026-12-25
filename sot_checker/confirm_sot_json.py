@@ -34,6 +34,10 @@ def main(argv=None):
         return 2
     from sot_checker.reporting import write_reports
     write_reports(output.resolve().parent, report)
+    from sot_checker.streaming import cleanup_completed_spills
+    for message in cleanup_completed_spills(output.resolve().parent,
+                                           required_reports=("sot_findings.csv", "sot_failure_summary.csv")):
+        print(message, file=sys.stderr)
     print(f"SOT {report['status']}: {len(report['issues'])} error(s), {len(report.get('warnings', []))} warning(s). Report: {output.resolve()}", flush=True)
     if report["status"] not in {"PASS", "WARNING"}:
         print("Automated DB QA skipped because SOT validation failed.")

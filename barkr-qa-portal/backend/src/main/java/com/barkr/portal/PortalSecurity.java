@@ -37,10 +37,10 @@ public class PortalSecurity {
         new ObjectMapper().writeValue(response.getWriter(), java.util.Map.of("message", message));
     }
 
-    @Bean SecurityFilterChain security(HttpSecurity http, PortalUsers users) throws Exception {
+    @Bean SecurityFilterChain security(HttpSecurity http, PortalUsers users, ActivityLog activity) throws Exception {
         http.authorizeHttpRequests(authorize -> authorize
                 .requestMatchers("/api/auth/session", "/api/auth/setup", "/api/auth/login", "/api/health").permitAll()
-                .requestMatchers("/api/auth/users", "/api/auth/users/**", "/api/configuration/database", "/api/configuration/database/**", "/api/configuration/cloud-sql").hasRole("ADMIN")
+                .requestMatchers("/api/activity", "/api/activity/**", "/api/auth/users", "/api/auth/users/**", "/api/configuration/database", "/api/configuration/database/**", "/api/configuration/cloud-sql", "/api/pending", "/api/pending/**").hasRole("ADMIN")
                 .requestMatchers(HttpMethod.PUT, "/api/configuration/mappings/**").hasRole("ADMIN")
                 .requestMatchers("/api/**").authenticated().anyRequest().permitAll());
         http.formLogin(login -> login.loginPage("/login").loginProcessingUrl("/api/auth/login")
@@ -86,6 +86,7 @@ public class PortalSecurity {
                 chain.doFilter(request, response);
             }
         }, AnonymousAuthenticationFilter.class);
+        http.addFilterBefore(new ActivityAuditFilter(activity), org.springframework.security.web.access.intercept.AuthorizationFilter.class);
         return http.build();
     }
 }

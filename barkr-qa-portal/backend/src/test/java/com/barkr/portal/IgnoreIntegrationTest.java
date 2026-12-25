@@ -57,7 +57,7 @@ class IgnoreIntegrationTest {
             assertEquals(parent, qa.getRun(child).path("parentRunId").asText());
             assertEquals(1, qa.getRun(child).path("counts").path("ignored").asInt());
             assertTrue(java.util.stream.StreamSupport.stream(qa.getRun(child).path("stages").spliterator(), false)
-                    .anyMatch(stage -> stage.path("id").asText().equals("sot") && stage.path("status").asText().equals("WARNING")));
+                    .anyMatch(stage -> stage.path("id").asText().equals("sot") && stage.path("status").asText().equals("PASSED")));
             String childReport = detail(qa, child);
             var childPreview = qa.preview(childReport, 0);
             assertEquals(0, childPreview.path("activeCount").asInt());
@@ -72,6 +72,56 @@ class IgnoreIntegrationTest {
             assertEquals("FAILED", qa.getRun(parent).path("status").asText());
             assertArrayEquals(input, Files.readAllBytes(runtime.resolve(parent).resolve("input/rerun.json")));
         } finally { qa.close(); }
+    }
+
+    @Test void aFileSentToPendingAfterAcceptedFindingsPassesSotAgainWhenLoadedFromPendingButNotOnceItChanged() throws Exception {
+        Path portal = Path.of("..").toAbsolutePath().normalize(), project = portal.resolve("../barkr-database-qa").normalize();
+        Path python = portal.resolve(".venv/Scripts/python.exe"); if (!Files.isRegularFile(python)) python = portal.resolve(".venv/bin/python");
+        QaService qa = new QaService(json, project.toString(), runtime.toString(), portal.resolve("bridge/qa_bridge.py").toString(), python.toString(), 60, 1024);
+        try (var bucket = new FakeSourceBucket()) {
+            qa.setSourceBucket(bucket.client(false));
+            ObjectNode record = (ObjectNode) json.readTree(portal.resolve("../sot_checker/examples/watch_valid.json").normalize().toFile()).get(0);
+            record.put("ID", "invalid-id"); byte[] input = json.createArrayNode().add(record).toString().getBytes(StandardCharsets.UTF_8);
+            String parent = qa.create("input", "watch", null, new MockMultipartFile("file", "carried.json", "application/json", input), null, false).path("id").asText();
+            waitFor(qa, parent);
+            assertFalse(qa.runDetails(parent).has("sendOffer"), "SOT failed");
+            String reportId = detail(qa, parent);
+            var preview = qa.preview(reportId, 0);
+            qa.ignoreFinding(reportId, 0, json.createObjectNode().put("sourceVersion", preview.path("sourceVersion").asText()).put("ignored", true).put("page", 0));
+            String child = qa.replay(parent, null, 0).path("id").asText();
+            waitFor(qa, child);
+            assertTrue(qa.runDetails(child).path("sendOffer").path("available").asBoolean(), qa.runDetails(child).path("sendOffer").toString());
+            var sent = qa.sendToPending(child).path("pending");
+            assertEquals(1, sent.path("acceptedFindings").path("groups").asInt());
+            assertEquals(child, sent.path("acceptedFindings").path("runId").asText());
+            assertArrayEquals(input, bucket.item("Watch/Pending/carried.json").orElseThrow().body(), "The unchanged file goes to Pending");
+
+            // A run from Pending applies the decisions the file's SOT pass relied on, and nothing else.
+            String fromPending = qa.sources("input", "pending").get(0).path("id").asText();
+            String reloaded = qa.create("input", "watch", fromPending, null, null, false).path("id").asText();
+            waitFor(qa, reloaded);
+            var run = qa.getRun(reloaded);
+            assertEquals(1, run.path("inheritedIgnoreCount").asInt());
+            assertTrue(sotStatus(run).equals("PASSED"), run.path("stages").toString());
+            assertTrue(run.path("logs").toString().contains("QA accepted on " + child), run.path("logs").toString());
+            assertTrue(Files.isRegularFile(runtime.resolve(reloaded).resolve("review/inherited-ignores.json")));
+
+            // The same name with other bytes is not the file QA reviewed: every finding is active again.
+            record.put("model", record.path("model").asText() + " II");
+            bucket.items.clear();
+            bucket.add("Watch/Pending/carried.json", json.createArrayNode().add(record).toString(), 99);
+            String changed = qa.create("input", "watch", qa.sources("input", "pending").get(0).path("id").asText(), null, null, false).path("id").asText();
+            waitFor(qa, changed);
+            var replaced = qa.getRun(changed);
+            assertFalse(replaced.has("inheritedIgnoreCount"));
+            assertEquals("FAILED", sotStatus(replaced));
+            assertTrue(replaced.path("logs").toString().contains("changed since " + child), replaced.path("logs").toString());
+        } finally { qa.close(); }
+    }
+
+    private static String sotStatus(com.fasterxml.jackson.databind.JsonNode run) {
+        for (var stage : run.path("stages")) if (stage.path("id").asText().equals("sot")) return stage.path("status").asText();
+        return "";
     }
 
     private String detail(QaService qa, String id) throws Exception {

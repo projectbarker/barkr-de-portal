@@ -98,16 +98,22 @@ public class PortalUsers implements UserDetailsService {
     public synchronized ObjectNode create(JsonNode body, String actor) throws IOException { return create(body, actor, role(body.path("role").asText("QA"))); }
     private ObjectNode create(JsonNode body, String actor, String access) throws IOException {
         String name = username(body.path("username").asText()), password = body.path("password").asText();
+        ActivityLog.detail("targetUser", name);
         if (password.length() < 12 || password.getBytes(StandardCharsets.UTF_8).length > 72) throw error(HttpStatus.BAD_REQUEST, "Use a password of at least 12 characters and no more than 72 UTF-8 bytes.");
         if (find(name) != null) throw error(HttpStatus.CONFLICT, "That username already exists.");
         ArrayNode next = users.deepCopy();
         ObjectNode user = next.addObject().put("username", name).put("passwordHash", passwords.encode(password)).put("role", access).put("enabled", true)
                 .put("createdAt", Instant.now().toString()).put("createdBy", actor);
-        persist(next); return publicUser(user);
+        persist(next);
+        ActivityLog.detail("role", access); ActivityLog.detail("enabled", true);
+        return publicUser(user);
     }
     public synchronized ObjectNode update(String name, JsonNode body, String actor) throws IOException {
         name = username(name);
         if (find(name) == null) throw error(HttpStatus.NOT_FOUND, "User not found.");
+        ActivityLog.detail("targetUser", name);
+        ActivityLog.detail("previousRole", find(name).path("role").asText());
+        ActivityLog.detail("previousEnabled", find(name).path("enabled").asBoolean());
         if (!body.path("enabled").isBoolean()) throw error(HttpStatus.BAD_REQUEST, "Choose whether the account is enabled.");
         String access = role(body.path("role").asText()); ArrayNode next = users.deepCopy(); ObjectNode changed = null;
         for (JsonNode entry : next) if (entry.path("username").asText().equals(name)) {
@@ -115,7 +121,9 @@ public class PortalUsers implements UserDetailsService {
                     .put("updatedAt", Instant.now().toString()).put("updatedBy", actor); break;
         }
         if (activeAdmins(next) == 0) throw error(HttpStatus.CONFLICT, "Keep at least one enabled administrator.");
-        persist(next); return publicUser(changed);
+        persist(next);
+        ActivityLog.detail("role", access); ActivityLog.detail("enabled", body.path("enabled").asBoolean());
+        return publicUser(changed);
     }
     @Override public synchronized UserDetails loadUserByUsername(String name) throws UsernameNotFoundException {
         ObjectNode user = find(name.trim().toLowerCase(Locale.ROOT));

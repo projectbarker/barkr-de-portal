@@ -119,7 +119,7 @@ test('a hanging ID request exits loading and offers a retry', async () => {
   view.requestTimeoutMs = 10;
   await view.loadIds(25, 0);
   assert.equal(view.idState(25).busy, false);
-  assert.match(view.idState(25).error, /timed out.*retry/i);
+  assert.match(view.idState(25).error, /Request timed out.*Try again/);
 });
 
 test('searching IDs sends the original finding index and encoded search text', async () => {

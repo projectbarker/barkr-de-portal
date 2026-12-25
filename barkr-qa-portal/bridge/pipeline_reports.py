@@ -39,7 +39,7 @@ def normalized_row(row, stage, name):
     status = {"PASSED": "PASS", "FAILED": "FAIL", "ERROR": "FAIL", "WARN": "WARNING"}.get(status, status)
     severity = str(row.get("severity") or ("INFO" if status == "PASS" else "WARNING" if status == "WARNING" else "ERROR")).upper()
     # Older warning files sometimes omitted severity/status; their filename is explicit.
-    if name == "sot_warnings.csv":
+    if name == "sot_warnings.csv" and status != "INFO":
         status, severity = "WARNING", "WARNING"
     number = row.get("record_number", "")
     if not number and str(row.get("record_index", "")).isdigit():
@@ -106,7 +106,7 @@ def consolidate_reports(output, summary=None):
                 if key not in fields:
                     fields.append(key)
     qa_groups, sot_fallback = Groups(), Groups()
-    counts = {"detail_passed": 0, "detail_errors": 0, "detail_warnings": 0}
+    counts = {"detail_passed": 0, "detail_errors": 0, "detail_warnings": 0, "detail_ignored": 0, "detail_info": 0}
     sot_errors = sot_warnings = 0
     qa_statuses = set()
 
@@ -116,14 +116,14 @@ def consolidate_reports(output, summary=None):
             row = normalized_row(raw, stage, path.name)
             if stage == "SOT":
                 if row["status"] == "WARNING": sot_warnings += 1
-                else: sot_errors += 1
+                elif row["status"] not in {"PASS", "INFO", "IGNORED"}: sot_errors += 1
                 if not (output / ("sot_warning_summary.csv" if row["status"] == "WARNING" else "sot_failure_summary.csv")).is_file():
                     sot_fallback.add(row)
             else:
                 qa_groups.add(row)
                 if stage in {"DATABASE_QA", "JSON_QA"}:
                     qa_statuses.add(row["status"])
-            count = "detail_passed" if row["status"] == "PASS" else "detail_warnings" if row["status"] == "WARNING" or row["severity"] == "WARNING" else "detail_errors"
+            count = "detail_ignored" if row["status"] == "IGNORED" else "detail_info" if row["status"] == "INFO" else "detail_passed" if row["status"] == "PASS" else "detail_warnings" if row["status"] == "WARNING" or row["severity"] == "WARNING" else "detail_errors"
             counts[count] += 1
             yield row
 
@@ -142,7 +142,7 @@ def consolidate_reports(output, summary=None):
         for name, status, severity in [("sot_failure_summary.csv", "FAIL", "ERROR"), ("sot_warning_summary.csv", "WARNING", "WARNING")]:
             if (output / name).is_file():
                 for row in read_rows(output / name):
-                    groups.append({**row, "stage": "SOT", "status": status, "severity": severity})
+                    groups.append({**row, "stage": "SOT", "status": row.get("status") or status, "severity": row.get("severity") or severity})
         groups.extend(sot_fallback.rows())
         groups.extend(qa_groups.rows())
         overall.update(counts)

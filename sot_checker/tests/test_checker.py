@@ -164,7 +164,7 @@ def test_bridge_connects_to_read_only_db_only_after_original_sot_pass(setup, mon
     conn = SimpleNamespace(info=SimpleNamespace(dbname='test'), set_session=lambda **s: sessions.append(s), rollback=lambda: None, close=lambda: None)
     from pushing_data_to_db import general_loader_script
     loaded = []
-    monkeypatch.setattr(general_loader_script, 'run_loader', lambda asset, path: loaded.extend(json.loads(path.read_text())) or 0)
+    monkeypatch.setattr(general_loader_script, 'run_loader', lambda asset, path, **kwargs: loaded.extend(json.loads(path.read_text())) or 0)
     monkeypatch.setattr(database, 'load_config', lambda *a: SimpleNamespace(dbname='test', host='offline', port=5432, user='test', password=''))
     monkeypatch.setattr(database, 'connect', lambda *a: conn if valid else pytest.fail('Database connected after SOT failure'))
     verified = []
@@ -172,10 +172,14 @@ def test_bridge_connects_to_read_only_db_only_after_original_sot_pass(setup, mon
         verified.extend((batch.path, record['ID']) for batch in batches for record in batch.records)
         return SimpleNamespace(rows=[{'status': 'PASS'}], queries=[], records_found=1, missing_records=0)
     monkeypatch.setattr(db_verifier, 'verify_batches', verify)
-    events = []
+    events, probes = [], []
     monkeypatch.setattr(bridge, 'emit', lambda kind, **data: events.append({'type': kind, **data}))
+    # Only the read-only SELECT 1 pre-flight runs before SOT; loading and QA connections still wait for a pass.
+    monkeypatch.setattr(bridge, 'check_database_connection', lambda root: probes.append(len(events)) or 'test')
     bridge.run(SimpleNamespace(project=str(project), output=str(output.parent / 'artifacts'), file=str(source), asset='all', mode='check', limit=None, run_id='SOT-TEST'))
     assert events[-1]['status'] == ('PASSED' if valid else 'FAILED')
+    sot_started = next(i for i, e in enumerate(events) if (e.get('name'), e.get('status')) == ('sot', 'RUNNING'))
+    assert len(probes) == 1 and probes[0] < sot_started
     assert sessions == ([{'readonly': True, 'autocommit': False}] if valid else [])
     assert verified == ([(source, row['ID'])] if valid else [])
     assert [record['ID'] for record in loaded] == ([row['ID']] if valid else [])
@@ -198,11 +202,15 @@ def test_sot_checks_the_whole_upload_before_any_qa_listing_limit(setup, monkeypa
     from src import database, db_verifier
     monkeypatch.setattr(database, 'connect', lambda *a: pytest.fail('Database started before the entire upload passed SOT'))
     monkeypatch.setattr(db_verifier, 'verify_batches', lambda *a: pytest.fail('QA started after SOT failure'))
-    events = []
+    events, probes = [], []
     monkeypatch.setattr(bridge, 'emit', lambda kind, **data: events.append({'type': kind, **data}))
+    # The read-only pre-flight is the only database contact allowed before the entire upload passes SOT.
+    monkeypatch.setattr(bridge, 'check_database_connection', lambda root: probes.append(len(events)) or 'test')
     bridge.run(SimpleNamespace(project=str(project), output=str(output.parent / 'artifacts'), file=str(source),
                                asset='watch', mode='check', limit=1, run_id='SOT-LIMIT'))
     assert events[-1]['status'] == 'FAILED'
+    sot_started = next(i for i, e in enumerate(events) if (e.get('name'), e.get('status')) == ('sot', 'RUNNING'))
+    assert len(probes) == 1 and probes[0] < sot_started
     report = json.loads((output.parent / 'artifacts/sot_report.json').read_text())
     assert report['records'] == 2
     assert report['status'] == 'FAIL'

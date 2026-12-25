@@ -56,7 +56,7 @@ class PortalSecurityTest {
         assertNotEquals(oldId, cookie.getId(), "login rotates the session ID"); return session(cookie);
     }
     @Test void anonymousRequestsAndWritesWithoutCsrfAreBlocked() throws Exception {
-        mvc.perform(get("/api/runs")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/runs")).andExpect(status().isUnauthorized()).andExpect(header().string("X-Request-ID", org.hamcrest.Matchers.matchesPattern("REQ-[0-9a-f-]{36}")));
         Session user = login("reviewer");
         mvc.perform(multipart("/api/runs").session(user.cookie).param("mode", "input")).andExpect(status().isForbidden());
         mvc.perform(get("/api/auth/session").session(user.cookie)).andExpect(jsonPath("$.user.role").value("QA"))
@@ -99,7 +99,7 @@ class PortalSecurityTest {
         String id = "RUN-REPLAY-TEST";
         Path directory = temporary.resolve("runtime").resolve(id); Files.createDirectories(directory);
         // Add only a harmless state fixture; no input is provided, so even an allowed replay cannot execute.
-        var state = json.createObjectNode().put("id", id).put("mode", "check").put("status", "FAILED").put("asset", "card");
+        var state = json.createObjectNode().put("id", id).put("mode", "check").put("status", "FAILED").put("asset", "card").put("startedBy", "reviewer");
         // The service loads persisted states at startup, so use its own map for this isolated fixture.
         var field = QaService.class.getDeclaredField("runs"); field.setAccessible(true);
         @SuppressWarnings("unchecked") var runs = (java.util.Map<String, com.fasterxml.jackson.databind.node.ObjectNode>) field.get(org.springframework.test.util.AopTestUtils.getTargetObject(qa));
@@ -112,7 +112,7 @@ class PortalSecurityTest {
     }
     @Test void rerunFromStartAndResumeCheckTheStoredModeBeforeAnyRule() throws Exception {
         String id = "RUN-RESUME-TEST";
-        var state = json.createObjectNode().put("id", id).put("mode", "check").put("status", "FAILED").put("asset", "card");
+        var state = json.createObjectNode().put("id", id).put("mode", "check").put("status", "FAILED").put("asset", "card").put("startedBy", "reviewer");
         var field = QaService.class.getDeclaredField("runs"); field.setAccessible(true);
         @SuppressWarnings("unchecked") var runs = (java.util.Map<String, com.fasterxml.jackson.databind.node.ObjectNode>) field.get(org.springframework.test.util.AopTestUtils.getTargetObject(qa));
         runs.put(id, state);
@@ -141,6 +141,20 @@ class PortalSecurityTest {
         mvc.perform(post("/api/auth/logout").session(reviewer.cookie).header("X-CSRF-TOKEN", reviewer.csrf)).andExpect(status().isOk());
         assertTrue(reviewer.cookie.isInvalid());
         mvc.perform(get("/api/runs")).andExpect(status().isUnauthorized());
+    }
+    @Test void everySignedInRoleCanReadTheDatabaseStatusButAnonymousCannot() throws Exception {
+        mvc.perform(get("/api/database/status")).andExpect(status().isUnauthorized());
+        // QA users run Database QA too. This test bridge does not exist, so the check reports itself unavailable.
+        for (String name : java.util.List.of("reviewer", "admin")) {
+            Session session = login(name);
+            String body = mvc.perform(get("/api/database/status").session(session.cookie)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.reachable").value(false)).andExpect(jsonPath("$.reason").value("unavailable"))
+                    .andExpect(jsonPath("$.host").doesNotExist()).andExpect(jsonPath("$.user").doesNotExist()).andExpect(jsonPath("$.password").doesNotExist())
+                    .andReturn().getResponse().getContentAsString();
+            assertFalse(body.contains(password));
+        }
+        assertTrue(qa.health().path("activeRun").isNull());
+        assertFalse(qa.health().has("database"), "health stays minimal");
     }
     @Test void failedLoginsAreThrottledAndSetupCannotBeClaimedAgain() throws Exception {
         Session anonymous = session(null);

@@ -388,6 +388,85 @@ test('QA Review resumes failed checks in the same run and opens the run monitor'
   assert.equal(page.busy(), '');
 });
 
+test('a preparing review can rerun from its retained input without waiting for review data', async () => {
+  const calls = [];
+  const {page, portal, navigation} = setup(async (url, options) => {
+    calls.push({url, method: options.method, body: options.body});
+    return {id: 'RUN-RESTARTED', status: 'QUEUED'};
+  });
+  page.router.url = '/qa-review?run=RUN-FAIL';
+  page.loading.set(true);
+  page.preparationMessage.set('Preparing QA review');
+  assert.equal(page.data(), null);
+  assert.equal(page.canRerun(), true);
+  assert.match(page.rerunHelp(), /original input and saved Ignore decisions/);
+  await page.rerun();
+  assert.deepEqual(calls, [{url: '/runs/RUN-FAIL/restart', method: 'POST', body: undefined}]);
+  assert.equal(portal.selected().id, 'RUN-RESTARTED');
+  assert.equal(navigation[0].join('/'), '/runs/RUN-RESTARTED');
+  assert.equal(page.busy(), '');
+});
+
+test('a preparing review can resume an eligible checkpoint without waiting for review data', async () => {
+  const calls = [];
+  const {page, navigation} = setup(async (url, options) => {
+    calls.push({url, method: options.method});
+    return {id: 'RUN-FAIL', status: 'QUEUED', mode: 'check'};
+  });
+  page.run.mode = 'check';
+  page.run.resume = {available: true, stage: 'qa', label: 'Automated Database QA'};
+  page.loading.set(true);
+  assert.equal(page.canResume(), true);
+  await page.resume();
+  assert.deepEqual(calls, [{url: '/runs/RUN-FAIL/resume', method: 'POST'}]);
+  assert.equal(navigation[0].join('/'), '/runs/RUN-FAIL');
+});
+
+test('pending review actions preserve permissions, unsaved edits, checkpoint and active-run guards', async () => {
+  const calls = [];
+  const {page, portal} = setup(async url => { calls.push(url); });
+  page.loading.set(true);
+  page.run.resume = {available: true, stage: 'qa', label: 'Automated Database QA'};
+  for (const block of ['dirty', 'busy', 'active', 'permission', 'checkpoint']) {
+    page.pending.set(block === 'dirty' ? {'field-1': {type: 'string', text: 'pending'}} : {});
+    page.busy.set(block === 'busy' ? 'save' : '');
+    portal.active.set(block === 'active' ? {id: 'RUN-OTHER'} : undefined);
+    portal.canRun = () => block !== 'permission';
+    page.run.resume = {available: block !== 'checkpoint', reason: 'SOT validation did not finish'};
+    assert.equal(page.canResume(), false, block);
+    await page.resume();
+    if (block !== 'checkpoint') {
+      assert.equal(page.canRerun(), false, block);
+      await page.rerun();
+    } else {
+      assert.equal(page.canRerun(), true);
+      assert.equal(page.resumeHelp(), '', 'without a checkpoint there is no resume to explain');
+    }
+  }
+  assert.deepEqual(calls, []);
+});
+
+test('review preparation errors do not prevent retrying the pipeline and action errors remain visible', async () => {
+  const {page, navigation} = setup(async () => { throw new Error('Another QA run is active'); });
+  page.error.set('Review preparation failed');
+  assert.equal(page.canRerun(), true);
+  await page.rerun();
+  assert.equal(page.error(), 'Another QA run is active');
+  assert.equal(page.busy(), '');
+  assert.equal(page.canRerun(), true);
+  assert.equal(page.data(), null);
+  assert.deepEqual(navigation, []);
+});
+
+test('an unloaded database review explains that rerun reuses the selected database records', () => {
+  const {page, portal} = setup();
+  page.run.mode = 'database';
+  portal.canRun = mode => ['input', 'database'].includes(mode);
+  page.loading.set(true);
+  assert.equal(page.canRerun(), true);
+  assert.match(page.rerunHelp(), /selected database records again/);
+});
+
 test('QA Review cannot resume past corrections, a missing checkpoint, permissions or another active run', async () => {
   const calls = [];
   const {page, portal} = setup(async url => {calls.push(url);});

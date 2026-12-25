@@ -9,7 +9,6 @@ body { font-family: Poppins, 'Segoe UI', sans-serif; font-size: 13px; font-weigh
 button, input, select, textarea { font-family: inherit; }
 h1 { font-size: 28px; line-height: 38px; font-weight: 600; letter-spacing: -.7px; }
 .panel h2, .summary-heading h2 { font-size: 15px; line-height: 24px; font-weight: 500; letter-spacing: -.2px; }
-.page-heading { padding-bottom: 21px; border-color: var(--gold); }
 .panel, .kpi, .pipeline-summary { border-color: var(--border); border-radius: 14px; box-shadow: 0 2px 5px #00000002; }
 .panel-heading p, .stage-content > p, .chart-footer, .review-filter, .config-items > div, .rule-row, .record-dropdown, .file-link strong, .report-table .file-link strong, .report-source { font-size: 13px; line-height: 20px; }
 label, .field-label, .form-section-heading h3, .stage-content > strong { font-size: 13px; line-height: 20px; font-weight: 500; }
@@ -117,6 +116,9 @@ main { padding-top: 30px; padding-bottom: 32px; }
 .review-page-panel .review-filter { padding: 20px 24px; flex-wrap: wrap; }
 .review-page-panel .review-filter > .count { flex-shrink: 0; width: auto; margin: 0; }
 .review-page-panel .review-filter .search-field { flex: 1; min-width: 180px; }
+.review-actions.review-pending-actions { position: static; justify-content: flex-end; border-top: 0; box-shadow: none; }
+.review-pending-help { padding: 0 24px 14px; margin: 0; color: #838383; font-size: 12px; line-height: 1.6; }
+@media(max-width: 740px) { .review-pending-actions > .inline { flex-direction: column; align-items: stretch; } .review-pending-actions .button { flex: 0 0 auto; width: 100%; min-width: 0; max-width: 100%; white-space: normal; text-align: center; line-height: 1.5; } }
 .review-page-empty { padding: 45px 24px; text-align: center; color: #888; }
 .review-page-empty > ui-icon { width: 30px; height: 30px; color: #b8a465; margin: 0 auto 18px; }
 .review-page-empty h2 { font-size: 16px; font-weight: 500; margin-bottom: 8px; }
@@ -124,17 +126,75 @@ main { padding-top: 30px; padding-bottom: 32px; }
 @media(max-width: 740px) { .review-run-panel { padding: 18px 20px; gap: 14px; } .review-run-picker { flex-basis: 100%; max-width: none; min-width: 0; } .review-page-panel .review-filter { padding: 18px 20px; } }
 .qa-review-toggle, .log-toggle { font-family: inherit; font-size: 14px; font-weight: 500; }
 .record-value, .cell-editor textarea, .log-console { font-family: Consolas, monospace; }
-.login-page { background: #fafafa; }
-.login-brand { font-family: inherit; letter-spacing: .02em; }
-.login-card h1 { font-weight: 500; }
-.login-divider { background: var(--gold); }
-.login-submit { font-family: inherit; }
 
 /* Run Details: actions for a run that stopped before it finished. */
+.offline-banner > div { min-width: 0; overflow-wrap: anywhere; }
+.offline-banner small { display: block; margin-top: 6px; font-size: 11px; color: var(--muted); }
+/* Run Details stage list, as the Figma stepper: a finished stage is a filled yellow circle with a dark check and a yellow line to the next; failures stay red. */
+.stage-indicator { width: 28px; height: 28px; }
+.stage-row.passed .stage-indicator, .stage-row.warning .stage-indicator { color: #0a0a0a; background: var(--gold); border-color: var(--gold); }
+.stage-row.running .stage-indicator { background: var(--accent-soft); border-color: var(--gold); }
+.stage-row.failed .stage-indicator { color: #b43c45; background: #fff2f3; border-color: #f1d8dc; }
+/* One continuous timeline: no dividers between stages. Each circle lines up with its stage title, so the connector (row top padding + circle, to the next circle) meets the next circle whatever the row height. */
+.stage-row { align-items: flex-start; padding: 14px 0; }
+.stage-row .stage-content { padding-top: 4px; }
+.stage-row > status-badge { margin-top: 2px; }
+.stage-row:after { top: 42px; height: calc(100% - 28px); background: #e6e6e6; }
+.stage-row.passed:after, .stage-row.warning:after { background: var(--gold); }
+.stage-row.passed .stage-content > strong, .stage-row.warning .stage-content > strong, .stage-row.running .stage-content > strong, .stage-row.failed .stage-content > strong { color: var(--ink); }
+.summary-stages li:not(:last-child)::after { background: #e6e6e6; }
+/* Run Details: a notice only when the worker is starting, finishing, quiet or unreachable; record progress sits in the running stage row. */
+.live-notice { display: flex; align-items: flex-start; gap: 12px; margin: 24px 28px 0; padding: 12px 14px; border: 1px solid #e3e3e3; border-radius: 13px; background: #fff; }
+.live-notice-icon { display: grid; place-items: center; width: 32px; height: 32px; flex-shrink: 0; border-radius: 9px; color: #876200; background: #ffe99a; }
+.live-notice-icon ui-icon { width: 16px; height: 16px; }
+.live-notice strong { display: block; font-size: 13px; line-height: 20px; font-weight: 500; color: #292929; }
+.live-notice p { margin: 0; font-size: 12px; line-height: 18px; color: #777; }
+.live-notice.delayed { border-color: #ecdfbf; background: #fffbf1; }
+.live-notice.delayed .live-notice-icon { color: #8e7339; background: #fff3cf; }
+.stage-progress { margin-top: 10px; max-width: 520px; }
+.stage-progress-track { height: 6px; border-radius: 4px; background: #f3edd8; overflow: hidden; }
+.stage-progress-track > span { display: block; height: 100%; border-radius: 4px; background: var(--gold); transition: width .4s ease; }
+.stage-progress small { display: block; margin-top: 6px; color: #886300; font-size: 12px; line-height: 18px; font-weight: 500; }
+/* Run Pipeline: the JSON upload, as a white card with a yellow icon tile and bar like the rest of the page; a spinner while the server starts the run. */
+.json-upload-progress { display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 12px; margin: 0 26px 22px; padding: 14px 16px; border: 1px solid #e3e3e3; border-radius: 13px; background: #fff; }
+.json-upload-icon { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; color: #876200; background: #ffe99a; }
+.json-upload-icon ui-icon { width: 16px; height: 16px; }
+.json-upload-icon .spinner { width: 14px; height: 14px; }
+.json-upload-body { min-width: 0; }
+.json-upload-heading, .json-upload-details { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.json-upload-heading strong { font-size: 13px; line-height: 20px; font-weight: 500; color: #292929; }
+.json-upload-heading > span { font-size: 13px; line-height: 20px; font-weight: 600; color: #886300; white-space: nowrap; }
+.json-upload-details { margin-top: 2px; flex-wrap: wrap; color: #777; font-size: 12px; line-height: 18px; }
+.json-upload-details p { margin: 0; }
+.json-upload-progress small { display: block; margin-top: 8px; color: #777; font-size: 12px; line-height: 18px; }
+.json-upload-track { margin-top: 10px; height: 6px; border-radius: 4px; background: #f3edd8; overflow: hidden; }
+.json-upload-track > span { display: block; height: 100%; border-radius: 4px; background: var(--gold); transition: width .3s ease; }
+@media (max-width: 600px) { .live-notice { margin: 18px 16px 0; } .json-upload-progress { margin: 0 20px 20px; padding: 14px; } }
+.inline-error, .settings-error, .activity-error, .login-hint { overflow-wrap: anywhere; }
+.activity-filters { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 16px; padding: 22px; }
+.activity-filters label { display: grid; align-content: start; gap: 7px; min-width: 0; }
+.activity-filters input, .activity-filters ui-select { width: 100%; min-width: 0; }
+.activity-filters input { height: 40px; border: 1px solid var(--border); border-radius: 9px; padding: 9px 12px; background: #fff; color: var(--ink); font: inherit; }
+.activity-filters input:focus { outline: 2px solid #ffd65b44; outline-offset: 1px; border-color: #d5b251; }
+.activity-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 22px; border-top: 1px solid var(--border); }
+.activity-help { padding: 0 22px 18px; color: var(--muted); font-size: 12px; }
+.activity-loading { display: flex; align-items: center; gap: 9px; padding: 18px 22px; color: var(--muted); }
+.activity-error, .activity-warning { margin: 0 22px 18px; padding: 13px 16px; border: 1px solid #efc7cc; border-radius: 8px; background: #fff7f8; color: #b83e50; }
+.activity-warning { color: #886300; border-color: #f0dfb4; background: #fffbf0; }
+.activity-table { min-width: 1050px; }
+.activity-table td { vertical-align: top; }
+.activity-table .activity-target, .activity-table .activity-details { min-width: 200px; max-width: 300px; white-space: normal; overflow-wrap: anywhere; }
+.activity-subtext { display: block; margin-top: 5px; font-size: 11px; color: var(--muted); }
+@media(max-width: 1100px) { .activity-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media(max-width: 740px) { .activity-filters { padding: 18px; gap: 13px; } .activity-filters label:nth-child(-n+3) { grid-column: 1 / -1; } .activity-toolbar { padding: 14px 18px; flex-wrap: wrap; } .activity-help { padding: 0 18px 16px; } }
+
+/* Keep long usernames readable without widening the whole page. */
+.execution-table .execution-user, .report-table .report-user { min-width: 170px; max-width: 240px; white-space: normal; overflow-wrap: anywhere; }
+
 .stopped-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .error-box .stopped-help { margin-top: 8px; color: #6f6f6f; font-size: 12px; line-height: 18px; }
 
 @media(max-width: 1100px) { .sidebar nav a { font-size: 11px; } }
 @media(max-width: 900px) { :root { --sidebar: 0px; } .sidebar { width: 232px; } .sidebar nav a { font-size: 12px; } }
 @media(max-width: 740px) { h1 { font-size: 25px; line-height: 34px; } main { padding-top: 24px; } .mode-card { padding: 15px; } .panel-heading { padding: 19px 20px; } .source-tabs button { padding: 6px 10px; } }
-@media(prefers-reduced-motion: reduce) { .button { transition: none; } }
+@media(prefers-reduced-motion: reduce) { .button, .stage-progress-track > span, .json-upload-track > span { transition: none; } }

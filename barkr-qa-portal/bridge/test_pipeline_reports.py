@@ -73,6 +73,20 @@ def test_success_without_findings_keeps_two_header_valid_reports(tmp_path):
     assert read(tmp_path / 'detailed_report.csv')[0]['status'] == 'PASS'
 
 
+def test_reviewed_findings_and_source_notices_do_not_count_as_warnings_or_errors(tmp_path):
+    save(tmp_path, 'sot_findings.csv', [])
+    # Older ignored CSVs may still carry WARNING severity. Status takes priority.
+    save(tmp_path, 'sot_ignored.csv', [{'record_id': 'reviewed', 'status': 'IGNORED', 'severity': 'WARNING'}])
+    save(tmp_path, 'sot_warnings.csv', [{'record_id': 'approved-source', 'status': 'INFO', 'severity': 'INFO'}])
+    save(tmp_path, 'database_qa.csv', [{'record_id': 'verified', 'status': 'PASS', 'severity': 'INFO'}])
+    consolidate_reports(tmp_path, {'status': 'PASSED', 'warnings': 0, 'ignored': 1})
+    summary = read(tmp_path / 'run_summary.csv')[0]
+    assert summary['status'] == summary['sot_status'] == summary['qa_status'] == 'PASSED'
+    assert summary['detail_errors'] == summary['detail_warnings'] == '0'
+    assert summary['detail_passed'] == summary['detail_ignored'] == summary['detail_info'] == '1'
+    assert {row['status'] for row in read(tmp_path / 'detailed_report.csv')} == {'PASS', 'INFO', 'IGNORED'}
+
+
 def test_execution_failure_without_prior_summary_is_in_both_reports(tmp_path):
     run = tmp_path / 'RUN-ERROR'; run.mkdir()
     (run / 'run.json').write_text(json.dumps({'id': 'RUN-ERROR', 'status': 'FAILED', 'error': 'Database unavailable', 'counts': {'records': 5}}))

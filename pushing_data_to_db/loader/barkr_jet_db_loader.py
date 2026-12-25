@@ -29,19 +29,36 @@ Required workspace-root .env variables:
 """
 from __future__ import annotations
 
-import json
 import os
 import sys
 import uuid
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import psycopg2
-from psycopg2 import sql
 from psycopg2.extras import register_uuid
 from dotenv import load_dotenv
+
+if __package__:
+    from .loader_support import (
+        LoaderSession,
+        acquire_json_lock_and_check_duplicate,
+        count_json_array,
+        get_or_create_identity,
+        get_or_create_uuid_pk,
+        iter_json_array,
+    )
+else:  # Direct execution: python loader/barkr_<asset>_db_loader.py
+    from loader_support import (  # type: ignore
+        LoaderSession,
+        acquire_json_lock_and_check_duplicate,
+        count_json_array,
+        get_or_create_identity,
+        get_or_create_uuid_pk,
+        iter_json_array,
+    )
 
 # psycopg2 UUID adapter for Python uuid.UUID <-> PostgreSQL uuid.
 register_uuid()
@@ -279,99 +296,6 @@ def connect_db():
         user=os.environ["DB_USER"],
         password=os.environ["DB_PASSWORD"],
     )
-
-
-def _lookup_lock(cur, table: str, values: Mapping[str, Any]) -> None:
-    # Natural-key columns do not have UNIQUE constraints in the supplied Q4 SQL.
-    # This advisory lock prevents concurrent executions of these loaders from
-    # racing on the same lookup tuple.
-    lock_payload = table + "|" + "|".join(f"{k}={values[k]!r}" for k in sorted(values))
-    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_payload,))
-
-
-def get_or_create_identity(
-    cur,
-    table: str,
-    pk_column: str,
-    values: Mapping[str, Any],
-    *,
-    case_insensitive_columns: Iterable[str] = (),
-) -> int:
-    ci = set(case_insensitive_columns)
-    _lookup_lock(cur, table, values)
-
-    conditions = []
-    params: list[Any] = []
-    for column, value in values.items():
-        ident = sql.Identifier(column)
-        if column in ci and value is not None:
-            conditions.append(sql.SQL("LOWER({}) = LOWER(%s)").format(ident))
-        else:
-            conditions.append(sql.SQL("{} IS NOT DISTINCT FROM %s").format(ident))
-        params.append(value)
-
-    query = sql.SQL("SELECT {} FROM {} WHERE {} LIMIT 1").format(
-        sql.Identifier(pk_column),
-        sql.Identifier(table),
-        sql.SQL(" AND ").join(conditions),
-    )
-    cur.execute(query, params)
-    row = cur.fetchone()
-    if row:
-        return int(row[0])
-
-    columns = list(values.keys())
-    insert = sql.SQL("INSERT INTO {} ({}) VALUES ({}) RETURNING {}").format(
-        sql.Identifier(table),
-        sql.SQL(", ").join(map(sql.Identifier, columns)),
-        sql.SQL(", ").join(sql.Placeholder() for _ in columns),
-        sql.Identifier(pk_column),
-    )
-    cur.execute(insert, [values[c] for c in columns])
-    return int(cur.fetchone()[0])
-
-
-def get_or_create_uuid_pk(
-    cur,
-    table: str,
-    pk_column: str,
-    values: Mapping[str, Any],
-) -> uuid.UUID:
-    _lookup_lock(cur, table, values)
-    conditions = [
-        sql.SQL("{} IS NOT DISTINCT FROM %s").format(sql.Identifier(column))
-        for column in values
-    ]
-    select = sql.SQL("SELECT {} FROM {} WHERE {} LIMIT 1").format(
-        sql.Identifier(pk_column),
-        sql.Identifier(table),
-        sql.SQL(" AND ").join(conditions),
-    )
-    cur.execute(select, list(values.values()))
-    row = cur.fetchone()
-    if row:
-        return row[0]
-
-    new_id = uuid.uuid4()
-    columns = [pk_column, *values.keys()]
-    insert = sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
-        sql.Identifier(table),
-        sql.SQL(", ").join(map(sql.Identifier, columns)),
-        sql.SQL(", ").join(sql.Placeholder() for _ in columns),
-    )
-    cur.execute(insert, [new_id, *values.values()])
-    return new_id
-
-
-def acquire_json_lock_and_check_duplicate(cur, json_id: uuid.UUID) -> uuid.UUID | None:
-    lock_payload = "AssetProcessing.json_id|" + str(json_id)
-    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_payload,))
-    cur.execute(
-        'SELECT asset_listing_id FROM "AssetProcessing" WHERE json_id = %s LIMIT 1',
-        (json_id,),
-    )
-    row = cur.fetchone()
-    return row[0] if row else None
 
 
 def insert_common(cur, item: Mapping[str, Any]) -> tuple[uuid.UUID, int]:
@@ -633,17 +557,6 @@ def load_record(cur, item: Mapping[str, Any]) -> tuple[str, uuid.UUID | None]:
     return "loaded", asset_listing_id
 
 
-def read_json_file(path: Path) -> list[dict[str, Any]]:
-    with path.open("r", encoding="utf-8") as handle:
-        payload = json.load(handle)
-    if not isinstance(payload, list):
-        raise ValidationError(f"{path} must contain a top-level JSON array")
-    for index, item in enumerate(payload):
-        if not isinstance(item, dict):
-            raise ValidationError(f"{path} item {index} is not a JSON object")
-    return payload
-
-
 def main(input_json: Any = None, *, result_callback=None) -> int:
     paths = [Path(input_json)] if input_json is not None else [Path(p) for p in JSON_PATHS]
     missing_files = [str(p) for p in paths if not p.exists()]
@@ -653,24 +566,27 @@ def main(input_json: Any = None, *, result_callback=None) -> int:
             + ", ".join(missing_files)
         )
 
-    batches = [(path, read_json_file(path)) for path in paths]
-    total = sum(len(records) for _, records in batches)
+    # Every file is checked completely before connecting; records are then read one at a time.
+    counts = [(path, count_json_array(path, ValidationError)) for path in paths]
+    total = sum(count for _, count in counts)
     loaded = skipped = failed = 0
     processed = 0
 
     conn = connect_db()
+    session = LoaderSession(conn)
     try:
         conn.autocommit = False
-        for path, records in batches:
-            print(f"\\nInput: {path} ({len(records)} records)")
-            for item in records:
+        for path, count in counts:
+            print(f"\\nInput: {path} ({count} records)")
+            for item in iter_json_array(path, ValidationError):
                 processed += 1
                 item_id = item.get("ID")
                 record_result = {"record_id": str(item_id or ""), "asset_type": ASSET_TYPE, "status": "PASS", "action": "", "message": ""}
                 try:
-                    with conn.cursor() as cur:
+                    # One transaction per record; see loader_support for the round-trip savings.
+                    with session.record() as cur:
                         status, listing_id = load_record(cur, item)
-                    conn.commit()
+                    session.commit()
                     record_result.update(action=status, asset_listing_id=str(listing_id))
                     if status == "loaded":
                         loaded += 1
@@ -685,7 +601,7 @@ def main(input_json: Any = None, *, result_callback=None) -> int:
                             f"existing_asset_listing_id={listing_id}"
                         )
                 except Exception as exc:
-                    conn.rollback()
+                    session.rollback()
                     failed += 1
                     record_result.update(status="FAIL", action="failed", message=f"{exc.__class__.__name__}: {exc}")
                     print(

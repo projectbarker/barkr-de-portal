@@ -2,7 +2,7 @@
 @if (eligible().length) {
   <section class="panel review-run-panel">
     <div class="review-run-picker"><label for="review-run">Execution</label><ui-select inputId="review-run" aria-label="Execution to review" [ngModel]="run()?.id || ''" (ngModelChange)="chooseRun($event)" [options]="options()" [disabled]="!!review?.dirty() || !!review?.busy()"/></div>
-    @if (run(); as selected) {<status-badge [status]="selected.status"/><a class="button secondary small" [routerLink]="['/runs', selected.id]">View execution<ui-icon name="chevron"/></a>}
+    @if (run(); as selected) {<status-badge [status]="p.runStatus(selected)"/><a class="button secondary small" [routerLink]="['/runs', selected.id]">View execution<ui-icon name="chevron"/></a>}
     @if (review?.dirty()) {<small class="review-switch-note">Save corrections before switching executions.</small>}
   </section>
   @if (run(); as selected) {
@@ -12,7 +12,9 @@
       @for (report of reports(); track report.id) {
         <div class="artifact">
           <ui-icon name="file"/>
-          <span>{{report.name}}<small>{{p.reportType(report)}} <span class="middot">·</span> {{p.size(report.bytes)}}</small></span>
+          @let info = p.reportInfo(report);
+          <span class="report-label" [attr.tabindex]="info ? 0 : null" [attr.aria-describedby]="info ? 'report-tip-' + report.id : null" (mouseenter)="p.placeReportTip($event)" (focus)="p.placeReportTip($event)" (keydown.escape)="p.hideReportTip($event)">{{report.name}}<small>{{p.reportType(report)}} <span class="middot">·</span> {{p.size(report.bytes)}}</small></span>
+          @if (info) {<div class="report-tip" role="tooltip" [id]="'report-tip-' + report.id"><strong>{{info.title}}</strong><p>{{info.about}}</p><p><b>CSV</b> {{info.csv}}</p>@if (report.hasJson && info.json) {<p><b>JSON</b> {{info.json}}</p>}</div>}
           <button type="button" class="button secondary small" (click)="p.showPreview(report)" [disabled]="p.previewLoading()" [attr.aria-label]="'Preview ' + report.name"><ui-icon name="eye"/> Preview</button>
           <a class="button secondary small" [href]="p.download(report)" [attr.aria-label]="'Download CSV ' + report.name"><ui-icon name="download"/> CSV</a>
           @if (report.hasJson) {<a class="button secondary small" [href]="p.jsonDownload(report)" [attr.aria-label]="'Download JSON ' + report.name"><ui-icon name="download"/> JSON</a>}

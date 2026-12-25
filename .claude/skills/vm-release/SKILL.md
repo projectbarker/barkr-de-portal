@@ -74,7 +74,7 @@ That gets you to the previous release only. To go further back, revert the bad c
 - Recover a deleted or overwritten file (30-day soft delete):
   1. `gcloud storage ls --soft-deleted gs://barkr-de-portal-runtime/runtime/<path>` lists the old generations.
   2. `gcloud storage restore gs://barkr-de-portal-runtime/runtime/<path>#<generation>` brings one back.
-- **Big source files** skip the browser upload: `gcloud storage cp big.json gs://barkr-de-portal-runtime/sources/input/` (or `sources/check/`). They appear in Run Pipeline's source list within about a minute (metadata cache TTL 60 s).
+- **Big source files** skip the browser upload: put them in the asset's final-dataset folder, `gcloud storage cp big.json gs://barkr-proprietary-data/<Asset>/Final_Dataset/`. Run Pipeline lists them under Existing files right away (admins). The VM reads that bucket with Storage Object Viewer and adds files to its `<Asset>/Pending/` folders (Send to Pending) with Storage Object Creator, conditioned to those folders; both are granted by `infra/gcp/bootstrap.sh`. "may not add files" on Run Details means the second grant is missing.
 - Mount settings live in `infra/vm/gcsfuse.yaml`. A change there makes the next deploy stop the portal, remount, and start it. Keep the TTLs finite: other people write to `sources/`. See `google-cloud-storage-fuse`.
 
 ## First admin account

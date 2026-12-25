@@ -98,10 +98,13 @@ def test_warning_continues_to_readonly_database_and_errors_still_block(tmp_path,
     bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
     events, sessions, consumed = [], [], []
     monkeypatch.setattr(bridge, 'emit', lambda kind, **data: events.append({'type': kind, **data}))
+    # Only the read-only SELECT 1 pre-flight runs before SOT; loading and QA connections still wait for a pass.
+    probes = []
+    monkeypatch.setattr(bridge, 'check_database_connection', lambda root: probes.append(len(events)) or 'test')
     conn = SimpleNamespace(info=SimpleNamespace(dbname='test'), set_session=lambda **s: sessions.append(s), rollback=lambda: None, close=lambda: None)
     from pushing_data_to_db import general_loader_script
     loaded = []
-    monkeypatch.setattr(general_loader_script, 'run_loader', lambda asset, path: loaded.extend(json.loads(path.read_text())) or 0)
+    monkeypatch.setattr(general_loader_script, 'run_loader', lambda asset, path, **kwargs: loaded.extend(json.loads(path.read_text())) or 0)
     monkeypatch.setattr(database, 'load_config', lambda *a: SimpleNamespace(dbname='test', host='offline', port=5432, user='test', password=''))
     monkeypatch.setattr(database, 'connect', lambda *a: conn if not invalid else pytest.fail('Connected after SOT error'))
     def verify(conn, batches):
@@ -113,6 +116,8 @@ def test_warning_continues_to_readonly_database_and_errors_still_block(tmp_path,
     assert events[-1]['status'] == result
     assert events[-1]['counts']['warnings'] == 1
     assert sessions == ([] if invalid else [{'readonly': True, 'autocommit': False}])
+    sot_started = next(i for i, e in enumerate(events) if (e.get('name'), e.get('status')) == ('sot', 'RUNNING'))
+    assert len(probes) == 1 and probes[0] < sot_started
     if not invalid:
         sequence = [(e.get('name'), e.get('status')) for e in events]
         assert sequence.index(('sot', 'WARNING')) < sequence.index(('push', 'RUNNING')) < sequence.index(('push', 'PASSED')) < sequence.index(('qa', 'RUNNING'))

@@ -21,7 +21,7 @@ Know which one you are changing.
 | Missing **required** text / lookup components | the literal `"N/A"` (`NA_TEXT`); the lookup row is resolved or created | no sentinel: lookup FK stays NULL, no `Unknown`/`N/A` row; partial tuples keep their NULLs (user-approved policy in [barkr-database-qa/README.md](../../../barkr-database-qa/README.md)) |
 | Missing required typed values (UUID, boolean, integer) | never invented; the record is rolled back and reported | fail the record |
 | JSON ID already loaded | **skipped, rows untouched**: `AssetProcessing.json_id` is checked under `pg_advisory_xact_lock` in `acquire_json_lock_and_check_duplicate()`; status `skipped` | **updated**: the listing and its features are reused and updated; prices are replaced as a snapshot (rows for other pricing-type/currency pairs are deleted) |
-| Transaction | one per JSON record (`conn.commit()` per record) | one per record |
+| Transaction | one per JSON record (`LoaderSession.commit()` per record, `loader/loader_support.py`) | one per record |
 
 Which policy is right is a **user decision**. Don't align one path to the other, and
 don't add a new placeholder value anywhere, without being asked.
@@ -80,8 +80,8 @@ from one stage:
 1. SOT: `sot_checker/SOT_Guidelines/DM-QA SOT Features of All Assets  - <Asset>.csv`, and
    `source_name_policy.json` if source names are approved separately (`sot-rules`).
 2. Portal loader: `pushing_data_to_db/loader/barkr_<asset>_db_loader.py` (copy the
-   structure of an existing one), registered in `LOADER_MODULES` and
-   `ASSET_CLASS_ALIASES` in `general_loader_script.py`.
+   structure of an existing one, including its `loader_support` imports and `main()`),
+   registered in `LOADER_MODULES` and `ASSET_CLASS_ALIASES` in `general_loader_script.py`.
 3. QA mappings: `barkr-database-qa/config/sot_feature_rules/<asset>.json`, plus its entry
    in `index.json` (`asset_rule_files`, `asset_count`).
 4. Engine: `src/schema_manifest.py` (`SUPPORTED_ASSET_TYPES`, `ASSET_TABLES`),
@@ -89,7 +89,7 @@ from one stage:
    `ASSET_LOOKUP_RELATIONSHIPS`, the discovery paths in `discover_cloud_records`),
    `src/input_validator.py` normalisation if needed.
 5. Bridge: the `selected` tuple in `run()` and the `--asset` choices in `qa_bridge.py`.
-6. Backend: `QaService.ASSETS`.
+6. Backend: `QaService.ASSETS`, and `SourceBucket.ASSET_FOLDERS` (its folder in `barkr-proprietary-data`) with the matching Pending prefix in `infra/gcp/bootstrap.sh`.
 7. Frontend: `ASSETS` in `barkr-qa-portal/frontend/src/main.ts`.
 8. Container smoke: `ASSETS` in `infra/container/container_smoke.py` (it imports every loader).
 9. Schema: the tables must exist in `verified-barkr-database.sql` / `sql/schema.sql`.

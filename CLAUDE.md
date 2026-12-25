@@ -72,7 +72,7 @@ Local database access uses the root `.env` (copy `.env.example`; never commit it
 | GCP project | What lives there |
 |---|---|
 | `barkr-de-portal` | VM `de-portal` (Docker Compose: `portal`, `cloud-sql-proxy`, `caddy` for HTTPS), Artifact Registry `de-portal`, Secret Manager `de-portal-db-password`, WIF pool `github`, service accounts `de-portal-vm` and `gha-deployer` |
-| `barker-365316` | Cloud SQL `barker-365316:us-central1:barker` and the bucket `barkr-de-portal-runtime` with every app file (unchanged ownership) |
+| `barker-365316` | Cloud SQL `barker-365316:us-central1:barker`, the bucket `barkr-de-portal-runtime` with every app file (unchanged ownership), and `barkr-proprietary-data`, whose `<Asset>/Final_Dataset/*.json` and `<Asset>/Pending/*.json` the portal reads as Existing files; it only adds files that passed SOT: to `<Asset>/Pending/` while still to load, to `<Asset>/Final_Dataset/` once a run loaded every record (never replaces or deletes) |
 
 - Settings: GitHub Environment `production` variables (`GCP_PROJECT_ID`, `GCE_INSTANCE`, `PORTAL_HOSTNAME`, `DB_NAME`, …) and one secret, `DB_PASSWORD`, which the deploy copies into Secret Manager.
 - One-time setup: `infra/gcp/bootstrap.sh` (read it first).
