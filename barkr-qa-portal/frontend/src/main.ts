@@ -831,7 +831,7 @@ class RunMonitor {
       <div class="source-heading"><div class="form-section-heading"><span>02</span><div><label class="field-label" for="source">Choose your source</label></div></div>@if (p.isAdmin()) {<div class="source-tabs"><button type="button" [class.current]="sourceMode === 'upload'" (click)="setSourceMode('upload')">Upload file</button><button type="button" [class.current]="sourceMode === 'existing'" (click)="setSourceMode('existing')">Existing files</button></div>}</div>
       @if (sourceMode === 'upload') {<div class="dropzone" [class.dragging]="dragging" (dragover)="$event.preventDefault(); dragging = true" (dragleave)="dragging = false" (drop)="drop($event)"><input type="file" id="source" accept=".json,application/json" (change)="pick($event)" [attr.aria-label]="'Upload JSON file'"/><span class="upload-symbol"><ui-icon [name]="file() ? 'file' : 'upload'"/></span>@if (file(); as f) {<strong>{{f.name}}</strong><p>{{p.size(f.size)}} <span class="middot">·</span> Click to replace</p>} @else {<strong>Drop your JSON file here, or <span class="gold-text">browse files</span></strong><p>JSON · Max {{p.maxUploadMB() | number}} MB</p>}</div>}
       @else {<div class="existing-source-folders" role="radiogroup" aria-label="Cloud Storage folder">@for (folder of folders; track folder.id) {<label class="folder-option" [class.current]="sourceFolder === folder.id"><input type="radio" name="sourceFolder" [value]="folder.id" [checked]="sourceFolder === folder.id" (change)="setSourceFolder(folder.id)"/><span>{{folder.label}}</span>@if (folder.id === 'pending' && readyCount()) {<span class="folder-count" [title]="readyCount() + ' ready to push'">{{readyCount()}}</span>}</label>}</div>
-        <div class="existing-source"><ui-icon name="folder"/><div><ui-select inputId="source" name="sourceId" aria-label="JSON source file" [(ngModel)]="sourceId" (ngModelChange)="resetPreview()" [options]="sourceOptions"/><p class="existing-source-path" role="status">{{sourceNote()}}</p>@if (selectedSource(); as chosen) {@if (sentFileNote(chosen); as note) {<p class="existing-source-meta" [class.loaded]="chosen.sent?.status === 'LOADED'">{{note}}</p>}}</div></div>}
+        <div class="existing-source"><ui-icon name="folder"/><div><ui-select inputId="source" name="sourceId" aria-label="JSON source file" [(ngModel)]="sourceId" (ngModelChange)="resetPreview()" [options]="sourceOptions"/><p class="existing-source-path" role="status">{{sourceNote()}}</p>@if (sourcesError()) {<p class="existing-source-error" role="alert"><ui-icon name="warning"/>{{sourcesError()}}</p>}@if (selectedSource(); as chosen) {@if (sentFileNote(chosen); as note) {<p class="existing-source-meta" [class.loaded]="chosen.sent?.status === 'LOADED'">{{note}}</p>}}</div></div>}
     }
     <div class="form-section-heading scope-heading"><span>{{mode === 'database' ? '02' : '03'}}</span><div><h3>Define the listing scope</h3></div></div>
     <div class="configuration-grid"><div><label for="asset">Asset type</label><ui-select inputId="asset" name="asset" aria-label="Asset type" [ngModel]="asset" (ngModelChange)="changeAsset($event)" [options]="assetOptions"/></div><div><label for="sampling">{{writesDatabase() ? 'Listings to push' : 'Listings to check'}}</label><ui-select inputId="sampling" name="sampling" aria-label="Listing selection" [ngModel]="sampling" (ngModelChange)="selectionModeChanged($event)" [options]="samplingOptions"/></div>@if (sampling === 'limit') {<div><label for="limit">{{writesDatabase() ? 'Number of listings to push' : 'Number of listings to check'}}</label><input id="limit" name="limit" type="number" [(ngModel)]="limit" min="1" max="1000000" required/></div>} @else {<div class="environment-field"><label>Environment</label><span><ui-icon name="database"/> {{mode === 'input' ? 'Local JSON' : 'Configured PostgreSQL'}}</span></div>}</div>
@@ -872,7 +872,7 @@ class RunPage {
   get assetOptions() { return this.assets.map(value => ({value, label: this.p.asset(value)})); }
   get sourceOptions() {
     const empty = this.sourceFolder === 'pending' ? 'No files in the Pending folders' : 'No files in the Final_Dataset folders';
-    const prompt = this.sourcesLoading() ? 'Loading files…' : this.sources().length ? 'Choose a JSON file' : empty;
+    const prompt = this.sourcesLoading() ? 'Loading files…' : this.sourcesError() ? 'Files could not be listed' : this.sources().length ? 'Choose a JSON file' : empty;
     // A file the portal sent reads "name (size) · the run that sent it", the way the admins' bell shows it, and in Pending whether it is loaded.
     return [{value: '', label: prompt}, ...this.sources().map(source => ({value: source.id, label: this.p.asset(source.asset) + ' · ' + this.sourceName(source) + ' (' + this.p.size(source.bytes) + ')'
       + (source.sent ? ' · ' + source.sent.runId + (this.sourceFolder !== 'pending' ? '' : source.sent.status === 'LOADED' ? ' · Loaded' : ' · Ready') : '')}))];
@@ -899,7 +899,7 @@ class RunPage {
   }
   get samplingOptions() { return [{value: 'all', label: 'All matching listings'}, {value: 'limit', label: 'Specify number of listings'}, this.mode === 'database' ? {value: 'balanced', label: '50 per asset, balanced by auction house'} : {value: 'selected', label: 'Choose individual listings'}]; }
   p = inject(Portal); router = inject(Router); route = inject(ActivatedRoute); assets = ASSETS; mode = this.p.isAdmin() ? 'check' : 'input'; asset = 'all'; sourceMode = 'upload'; sourceId = ''; sampling = 'all'; limit = 50; dragging = false;
-  sources = signal<Source[]>([]); sourcesLoading = signal(false); file = signal<File | null>(null); busy = signal(false); error = signal('');
+  sources = signal<Source[]>([]); sourcesLoading = signal(false); sourcesError = signal(''); file = signal<File | null>(null); busy = signal(false); error = signal('');
   listingPage = signal<ListingPage | null>(null); previewBusy = signal(false); selectedRows = signal<number[]>([]); listingSearch = '';
   uploadProgress = signal<UploadProgress | null>(null); uploadKind = signal<'run' | 'preview'>('run');
   private uploadGeneration = 0;
@@ -1017,7 +1017,7 @@ class RunPage {
   /** Only the latest listing counts: the mode or the folder may change while one is loading. */
   async loadSources() {
     const request = ++this.sourceRequest;
-    this.sourcesLoading.set(true);
+    this.sourcesLoading.set(true); this.sourcesError.set('');
     try {
       const sources = await this.p.api<Source[]>('/sources?mode=' + this.mode + (this.sourceFolder === 'pending' ? '&folder=pending' : ''));
       if (request !== this.sourceRequest) return;
@@ -1029,7 +1029,8 @@ class RunPage {
         this.linkedSource = '';
       }
     }
-    catch (e) { if (request === this.sourceRequest) this.error.set((e as Error).message); }
+    // Shown under the picker, which would otherwise read "No files" when the bucket could not be listed at all.
+    catch (e) { if (request === this.sourceRequest) { this.sources.set([]); this.sourcesError.set((e as Error).message); } }
     finally { if (request === this.sourceRequest) this.sourcesLoading.set(false); }
   }
   pick(event: Event) { const file = (event.target as HTMLInputElement).files?.[0]; if (file) this.validateFile(file); }

@@ -162,6 +162,21 @@ test('loads existing files for the full pipeline', async () => {
   assert.equal(page.sourcesLoading(), false);
 });
 
+test('a bucket that cannot be listed says why at the picker, not "No files", and a later listing clears it', async () => {
+  let fail = true;
+  const reason = 'The portal may not read gs://barkr-proprietary-data. Grant its service account Storage Object Viewer on that bucket.';
+  const {page, portal} = setup(async () => { if (fail) throw new Error(reason); return [{id: 'final-a', name: 'a.json', bytes: 1, asset: 'card', uri: 'gs://b/Card/Final_Dataset/a.json'}]; });
+  portal.asset = value => value; portal.size = bytes => bytes + ' B';
+  await page.loadSources();
+  assert.equal(page.sourcesError(), reason);
+  assert.equal(page.error(), '', 'The form-level error stays free for submit problems');
+  assert.equal(page.sourceOptions[0].label, 'Files could not be listed');
+  fail = false;
+  await page.loadSources();
+  assert.equal(page.sourcesError(), '');
+  assert.equal(page.sourceOptions[0].label, 'Choose a JSON file');
+});
+
 test('existing files are labelled by asset type, show their Cloud Storage path and send only the chosen id', async () => {
   const bodies = [];
   const files = [{id: 'f1', name: 'sot_adjusted_artwork_remapped.json', bytes: 739681207, asset: 'artwork', uri: 'gs://barkr-proprietary-data/Artwork/Final_Dataset/sot_adjusted_artwork_remapped.json'}];
