@@ -85,7 +85,7 @@ def check_http(base, allow_setup=False, attempts=90, interval=1):
             time.sleep(interval)
     else:
         raise RuntimeError('Portal did not become healthy: ' + last)
-    for path in ['/', '/login', '/run', '/history', '/reports', '/qa-review', '/configuration']:
+    for path in ['/', '/login', '/run', '/history', '/reports', '/qa-review', '/activity', '/configuration']:
         status, body = request(base, path)
         if status != 200 or not isinstance(body, bytes) or b'<html' not in body.lower():
             raise RuntimeError(f'Angular route {path} did not return its HTML page (HTTP {status})')

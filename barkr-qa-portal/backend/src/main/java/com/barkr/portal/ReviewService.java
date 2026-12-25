@@ -293,7 +293,9 @@ public class ReviewService {
         Process process = builder.start();
         try {
             if (!process.waitFor(operationTimeoutSeconds, TimeUnit.SECONDS)) {
-                process.destroyForcibly();
+                // Wait for the stopped tool to exit, so it no longer holds operation.log or writes to the run's review folder.
+                process.descendants().forEach(ProcessHandle::destroyForcibly);
+                process.destroyForcibly().waitFor(10, TimeUnit.SECONDS);
                 String operation = arguments.get(0).equals("apply") ? "Writing the corrected JSON" : "Preparing QA review";
                 throw error(HttpStatus.REQUEST_TIMEOUT, operation + " exceeded the preparation time limit. Retry, or ask an administrator to check the review worker logs.");
             }
