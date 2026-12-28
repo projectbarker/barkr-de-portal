@@ -271,6 +271,10 @@ tbody tr:hover { background:#ffffff; }
 .log-console time { color:#838383; }
 .run-artifacts { padding: 22px 28px; }
 .run-artifacts h3 { font-size: .875rem; color:#646464; }
+/* While a run is in progress its reports are shown blurred and cannot be opened (inert): they open when it finishes. */
+.run-artifacts.reports-pending .report-rows { filter: blur(3px); opacity: .5; pointer-events: none; user-select: none; }
+.reports-pending-note { display:flex; align-items:center; gap:8px; margin: 2px 0 10px; color:#646464; font-size: .8125rem; line-height: 20px; }
+.reports-pending-note ui-icon { flex: none; width:16px; height:16px; color:#838383; }
 .artifact { border-radius:8px; background:#ffffff; }
 .artifact > ui-icon { color:#838383; }
 .artifact > span { font-size: .875rem; color:#646464; overflow-wrap: anywhere; }

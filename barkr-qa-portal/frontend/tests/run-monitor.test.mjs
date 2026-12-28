@@ -254,6 +254,21 @@ test('the sent note says whether admins were asked to push the file, or which ru
   assert.equal(monitor.sentTitle(final), 'In Final_Dataset, loaded to the database');
   assert.match(monitor.sentNote(run, final), /^Sent by analyst on Dec 2[45], .+\. This run loaded every record\.$/);
   assert.match(monitor.sentNote(run, {...final, sotRunId: 'RUN-SOT'}), /This run loaded every record of the file that passed SOT in RUN-SOT\.$/);
-  // The same bytes were already in Final_Dataset under that name: no second copy, and the note does not claim a send.
+  // Runs recorded while an identical Final_Dataset file was used instead of a new copy keep saying so.
   assert.match(monitor.sentNote(run, {...final, alreadyThere: true}), /^The file was already there with these exact bytes, so no second copy was added \(checked by analyst on Dec 2[45], .+\)\. This run loaded every record\.$/);
+});
+
+test('run reports stay blurred and closed until the run finishes', () => {
+  const {monitor, portal} = setup();
+  portal.reports = signal([]);
+  const running = {...stopped, status: 'RUNNING'};
+  assert.equal(monitor.reportsWaitNote(running), 'The reports open when the run finishes.');
+  portal.reports.set([{id: 'r1', runId: 'RUN-1', name: 'RUN-1_w_run_summary.csv', type: 'Run summary', bytes: 900}]);
+  assert.equal(monitor.reportsWaitNote(running), 'The reports open when the run finishes. Until then they may be incomplete or from an earlier attempt.');
+  // The section shows from the start of the run; while the run is queued or running its rows are blurred, unclickable and unfocusable.
+  const page = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+  assert.match(page, /@if \(reports\(\)\.length \|\| p\.activeRun\(run\)\) \{<div class="run-artifacts" \[class\.reports-pending\]="p\.activeRun\(run\)">/);
+  assert.match(page, /<div class="report-rows" \[attr\.inert\]="p\.activeRun\(run\) \? '' : null" \[attr\.aria-hidden\]="p\.activeRun\(run\) \? 'true' : null">@for \(report of reports\(\)/);
+  const css = readFileSync(new URL('../src/workspace.css', import.meta.url), 'utf8');
+  assert.match(css, /\.run-artifacts\.reports-pending \.report-rows \{ filter: blur\(3px\); opacity: \.5; pointer-events: none; user-select: none; \}/);
 });

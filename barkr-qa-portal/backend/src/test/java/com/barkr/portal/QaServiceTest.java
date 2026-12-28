@@ -849,42 +849,61 @@ class QaServiceTest {
         }
     }
 
-    @Test void aMoveUsesTheFinalDatasetFileThatAlreadyHoldsTheSameBytesInsteadOfAddingASecondCopy() throws Exception {
+    @Test void aMovedFileWhoseNameIsTakenInFinalDatasetIsAddedUnderTheRunsNameEvenWithTheSameBytes() throws Exception {
         var previous = org.springframework.security.core.context.SecurityContextHolder.getContext();
-        String cards = "[{\"ID\":\"c1\",\"asset_type\":\"Card\"}]", others = "[{\"ID\":\"c5\",\"asset_type\":\"Card\"}]";
+        String cards = "[{\"ID\":\"c1\",\"asset_type\":\"Card\"}]";
         try (var fake = new FakeSourceBucket(); var close = new ServiceCloser(service(PENDING_BRIDGE))) {
-            fake.add("Card/Pending/dup.json", cards, 7).add("Card/Final_Dataset/dup.json", cards, 8)
-                    .add("Card/Pending/clash.json", cards, 9).add("Card/Final_Dataset/clash.json", others, 10);
+            fake.add("Card/Pending/dup.json", cards, 7).add("Card/Final_Dataset/dup.json", cards, 8);
             QaService qa = close.value;
             qa.setSourceBucket(fake.client(true));
             try {
                 signIn("operator@example.test", "ROLE_ADMIN");
-                java.util.function.Function<String, String> source = name -> {
-                    try { return qa.sources("check", "pending").stream().filter(s -> s.path("name").asText().equals(name)).findFirst().orElseThrow().path("id").asText(); }
-                    catch (java.io.IOException e) { throw new java.io.UncheckedIOException(e); }
-                };
-                java.util.function.Supplier<List<String>> finals = () -> fake.items.stream().map(FakeSourceBucket.Item::name).filter(name -> name.startsWith("Card/Final_Dataset/")).sorted().toList();
-
-                // The name is taken by exactly these bytes: that file is used, and only the Pending file is removed.
-                String dup = qa.create("check", "card", source.apply("dup.json"), null, null, false).path("id").asText();
+                String sourceId = qa.sources("check", "pending").stream().filter(s -> s.path("name").asText().equals("dup.json")).findFirst().orElseThrow().path("id").asText();
+                String run = qa.create("check", "card", sourceId, null, null, false).path("id").asText();
                 awaitIdle(qa);
-                var moved = qa.sendToFinalDataset(dup);
-                assertEquals("gs://example-data/Card/Final_Dataset/dup.json", moved.path("finalDataset").path("uri").asText());
-                assertTrue(moved.path("finalDataset").path("alreadyThere").asBoolean(), moved.path("finalDataset").toString());
-                assertEquals(8, moved.path("finalDataset").path("generation").asLong(), "The file already there, unchanged");
+                var moved = qa.sendToFinalDataset(run);
+                // Each push shows as its own file: the one already there is kept as it is, this run's copy goes beside it.
+                assertEquals("gs://example-data/Card/Final_Dataset/dup_" + run + ".json", moved.path("finalDataset").path("uri").asText());
+                assertEquals(8, fake.item("Card/Final_Dataset/dup.json").orElseThrow().generation());
+                assertEquals(cards, new String(fake.item("Card/Final_Dataset/dup_" + run + ".json").orElseThrow().body()));
                 assertEquals("REMOVED", moved.path("pendingCopy").path("status").asText());
-                assertEquals(List.of("Card/Final_Dataset/clash.json", "Card/Final_Dataset/dup.json"), finals.get(), "No second copy");
                 assertTrue(fake.item("Card/Pending/dup.json").isEmpty());
-                assertTrue(moved.path("logs").toString().contains("already holds these exact bytes"), moved.path("logs").toString());
+            } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
+        }
+    }
 
-                // The name is taken by other bytes: the file goes beside it under the run's name, and the other file is untouched.
-                String clash = qa.create("check", "card", source.apply("clash.json"), null, null, false).path("id").asText();
+    @Test void aMoveLeftUnfinishedOnAFileThatWasAlreadyInFinalDatasetAddsTheRunsOwnCopy() throws Exception {
+        var previous = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        String cards = "[{\"ID\":\"c1\",\"asset_type\":\"Card\"}]";
+        try (var fake = new FakeSourceBucket()) {
+            fake.add("Card/Pending/dup.json", cards, 7).add("Card/Final_Dataset/dup.json", cards, 8);
+            String run;
+            try (var close = new ServiceCloser(service(PENDING_BRIDGE))) {
+                QaService qa = close.value;
+                qa.setSourceBucket(fake.client(true));
+                signIn("operator@example.test", "ROLE_ADMIN");
+                String sourceId = qa.sources("check", "pending").stream().filter(s -> s.path("name").asText().equals("dup.json")).findFirst().orElseThrow().path("id").asText();
+                run = qa.create("check", "card", sourceId, null, null, false).path("id").asText();
                 awaitIdle(qa);
-                var beside = qa.sendToFinalDataset(clash);
-                assertEquals("gs://example-data/Card/Final_Dataset/clash_" + clash + ".json", beside.path("finalDataset").path("uri").asText());
-                assertFalse(beside.path("finalDataset").has("alreadyThere"));
-                assertEquals(others, new String(fake.item("Card/Final_Dataset/clash.json").orElseThrow().body()));
-                assertEquals("REMOVED", beside.path("pendingCopy").path("status").asText());
+            }
+            // As the Dec 28 release recorded it: the identical file already there was used, then the removal was refused.
+            Path state = temporary.resolve("runtime").resolve(run).resolve("run.json");
+            var mapper = new ObjectMapper();
+            var saved = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree(state.toFile());
+            saved.putObject("finalDataset").put("uri", "gs://example-data/Card/Final_Dataset/dup.json").put("generation", 8).put("status", "LOADED").put("alreadyThere", true);
+            Files.writeString(state, mapper.writeValueAsString(saved));
+            try (var close = new ServiceCloser(service(PENDING_BRIDGE))) {
+                QaService qa = close.value;
+                qa.setSourceBucket(fake.client(true));
+                signIn("operator@example.test", "ROLE_ADMIN");
+                var offer = qa.runDetails(run).path("sendOffer");
+                assertTrue(offer.path("fromPending").asBoolean(), offer.toString());
+                assertFalse(offer.has("finalUri"), "The file already there is not this run's copy");
+                var moved = qa.sendToFinalDataset(run);
+                assertEquals("gs://example-data/Card/Final_Dataset/dup_" + run + ".json", moved.path("finalDataset").path("uri").asText());
+                assertFalse(moved.path("finalDataset").has("alreadyThere"));
+                assertEquals(8, fake.item("Card/Final_Dataset/dup.json").orElseThrow().generation());
+                assertEquals("REMOVED", moved.path("pendingCopy").path("status").asText());
             } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
         }
     }

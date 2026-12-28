@@ -201,18 +201,6 @@ class SourceBucket {
     }
 
     /** Whether {@code gs://<bucket>/<name>} exists and holds exactly the bytes of {@code file}; false for a null name. */
-    /**
-     * The file already at {@code <Asset>/<folder>/<fileName>}, when it holds exactly the bytes of {@code file}; otherwise
-     * null. Lets a copy whose name is taken by the same file use that file instead of adding a second one.
-     */
-    SourceObject same(String asset, String folder, String fileName, Path file) {
-        String assetFolder = ASSET_FOLDERS.get(asset);
-        if (assetFolder == null || !Set.of(FINAL, PENDING).contains(folder)) throw new IllegalArgumentException("Invalid file: " + asset + "/" + folder + "/" + fileName);
-        JsonNode object = describe(assetFolder + "/" + folder + "/" + fileName, token(READ_ONLY_SCOPE));
-        try { return object != null && sameBytes(object, file) ? object(object) : null; }
-        catch (IOException e) { throw problem("The file to send could not be read on the server."); }
-    }
-
     boolean holds(String name, Path file) {
         JsonNode object = name == null ? null : describe(name, token(READ_ONLY_SCOPE));
         try { return object != null && sameBytes(object, file); }
@@ -234,7 +222,7 @@ class SourceBucket {
     private JsonNode describe(String name, String token, Duration wait) {
         String where = "gs://" + bucket + "/" + name;
         HttpResponse<InputStream> found = now(HttpRequest.newBuilder(endpoint.resolve("storage/v1/b/" + encode(bucket) + "/o/" + encode(name)
-                + "?fields=" + encode("name,size,generation,updated,md5Hash,crc32c"))).GET().timeout(wait), token, where);
+                + "?fields=" + encode("name,size,generation,md5Hash,crc32c"))).GET().timeout(wait), token, where);
         if (found.statusCode() == 404) { close(found); return null; }
         try (InputStream in = body(CompletableFuture.completedFuture(found), "The bucket gs://" + bucket + " was not found.", false)) { return json.readTree(in); }
         catch (IOException e) { throw problem("Cloud Storage did not describe " + where + ". Try again."); }
