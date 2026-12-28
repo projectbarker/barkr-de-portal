@@ -213,6 +213,26 @@ test('a passed SOT & JSON QA run sends its file to Pending once, and a refusal i
   assert.equal(loaded.portal.selected().finalDataset.uri, 'gs://b/Artwork/Final_Dataset/lots.json');
 });
 
+test('a loaded Pending file is moved to Final_Dataset, and the page says what happened to the Pending file', () => {
+  const {monitor, portal} = setup();
+  portal.userLabel = name => name.split('@')[0];
+  const offer = {available: true, target: 'Final_Dataset', asset: 'card', folder: 'gs://b/Card/Final_Dataset/', fromPending: true, pendingUri: 'gs://b/Card/Pending/c.json'};
+  assert.equal(monitor.sendLabel({available: true, target: 'Pending'}), 'Send to Pending');
+  assert.equal(monitor.sendLabel({available: true, target: 'Final_Dataset'}), 'Send to Final_Dataset', 'An upload that loaded every record is copied, not moved');
+  assert.equal(monitor.sendLabel(offer), 'Move to Final_Dataset');
+  assert.equal(monitor.sendLabel({...offer, finalUri: 'gs://b/Card/Final_Dataset/c.json'}), 'Move to Final_Dataset', 'Finishing a move is the same action');
+  monitor.sending.set(true);
+  assert.equal(monitor.sendLabel(offer), 'Moving…');
+  monitor.sending.set(false);
+
+  const copy = {uri: 'gs://b/Card/Pending/c.json', finalUri: 'gs://b/Card/Final_Dataset/c.json'};
+  assert.equal(monitor.pendingCopyNote({...copy, status: 'REMOVED'}), 'Moved from gs://b/Card/Pending/c.json, which is no longer in Pending.');
+  assert.equal(monitor.pendingCopyNote({...copy, status: 'ABSENT'}), 'gs://b/Card/Pending/c.json was already gone from Pending.');
+  assert.match(monitor.pendingCopyNote({...copy, status: 'KEPT'}), /stays in Pending: it no longer holds the bytes this run loaded\.$/);
+  const final = {uri: copy.finalUri, sentBy: 'admin@example.test', sentAt: '2026-12-24T20:13:00Z', runId: 'RUN-MOVE', status: 'LOADED', loadedRunId: 'RUN-MOVE'};
+  assert.match(monitor.sentNote({...stopped, id: 'RUN-MOVE', pendingCopy: {...copy, status: 'REMOVED'}}, final), /This run loaded every record\. Moved from gs:\/\/b\/Card\/Pending\/c\.json, which is no longer in Pending\.$/);
+});
+
 test('the sent note says whether admins were asked to push the file, or which run loaded it, and what QA accepted', () => {
   const {monitor, portal} = setup();
   portal.userLabel = name => name.split('@')[0];
@@ -224,6 +244,11 @@ test('the sent note says whether admins were asked to push the file, or which ru
   assert.match(monitor.sentNote(run, {...sent, status: 'READY', acceptedFindings: {groups: 7, runId: 'RUN-SENT'}}), /The 7 SOT finding groups QA accepted go with it\.$/);
   assert.match(monitor.sentNote(run, {...sent, status: 'READY', acceptedFindings: {groups: 1, runId: 'RUN-SENT'}}), /The 1 SOT finding group QA accepted goes with it\.$/);
   assert.equal(monitor.sentTitle({...sent, status: 'READY'}), 'In Pending, ready to push to the database');
+  // Removed or replaced in the bucket outside the portal: no longer on the admins' list.
+  assert.equal(monitor.sentTitle({...sent, status: 'GONE', goneReason: 'removed'}), 'No longer in Pending');
+  assert.match(monitor.sentNote(run, {...sent, status: 'GONE', goneReason: 'removed', goneAt: '2026-12-28T09:00:00Z'}),
+    /^Sent by analyst on Dec 2[45], .+\. It was later removed from Pending outside the portal \(noticed Dec 2[78], .+\), so it is off the admins' ready list\.$/);
+  assert.match(monitor.sentNote(run, {...sent, status: 'GONE', goneReason: 'replaced'}), /\. Another file has since replaced it in Pending, so it is off the admins' ready list\.$/);
   // Final_Dataset: this run loaded every record, after its own SOT check or the one recorded when the file went to Pending.
   const final = {...sent, uri: 'gs://b/Watch/Final_Dataset/w.json', status: 'LOADED', loadedRunId: 'RUN-SENT'};
   assert.equal(monitor.sentTitle(final), 'In Final_Dataset, loaded to the database');

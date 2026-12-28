@@ -825,7 +825,7 @@ class QaServiceTest {
                 var partialOffer = qa.runDetails(partial.path("id").asText()).path("sendOffer");
                 assertFalse(partialOffer.path("available").asBoolean(), partialOffer.toString());
                 assertEquals("Pending", partialOffer.path("target").asText());
-                // The run that loaded every record offers the file to Final_Dataset, with the files already in the database.
+                // The run that loaded every record moves the file to Final_Dataset, with the files already in the database.
                 String loadId = load.path("id").asText();
                 var toFinal = qa.runDetails(loadId).path("sendOffer");
                 assertEquals("Final_Dataset", toFinal.path("target").asText(), toFinal.toString());
@@ -835,9 +835,67 @@ class QaServiceTest {
                 assertEquals("gs://example-data/Artwork/Final_Dataset/artworks.json", finalCopy.path("uri").asText());
                 assertEquals("LOADED", finalCopy.path("status").asText());
                 assertEquals(artwork, new String(fake.item("Artwork/Final_Dataset/artworks.json").orElseThrow().body()));
-                assertTrue(fake.item("Artwork/Pending/artworks.json").isPresent(), "The Pending copy stays; the portal never deletes");
+                assertTrue(fake.item("Artwork/Pending/artworks.json").isEmpty(), "Moved: the Pending copy is removed");
+                assertTrue(fake.item("Artwork/Pending/artworks_" + second + ".json").isPresent(), "Only the file this run loaded");
+                var moved = qa.getRun(loadId).path("pendingCopy");
+                assertEquals("REMOVED", moved.path("status").asText(), moved.toString());
+                assertEquals(uri, moved.path("uri").asText());
+                assertEquals(uri, qa.getRun(loadId).path("finalDataset").path("movedFrom").asText());
+                assertFalse(qa.runDetails(loadId).has("sendOffer"), "Nothing is left to move");
+                assertEquals(List.of("artworks_" + second + ".json"), qa.sources("check", "pending").stream().map(source -> source.path("name").asText()).toList());
                 assertEquals(loadId, qa.sources("check", "final").get(0).path("sent").path("runId").asText());
                 assertEquals(1, qa.pendingNotices().path("items").size(), "Final_Dataset files never reach the admins' ready list");
+            } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
+        }
+    }
+
+    @Test void aReadyFileRemovedOrReplacedInTheBucketLeavesTheAdminsList() throws Exception {
+        var previous = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        String artwork = "[{\"ID\":\"a1\",\"asset_type\":\"Artwork\"}]";
+        try (var fake = new FakeSourceBucket(); var close = new ServiceCloser(service(PENDING_BRIDGE))) {
+            QaService qa = close.value;
+            qa.setSourceBucket(fake.client(false));
+            try {
+                signIn("analyst@example.test", "ROLE_QA");
+                List<String> runs = new java.util.ArrayList<>();
+                for (String name : List.of("removed.json", "replaced.json", "kept.json")) {
+                    runs.add(qa.create("input", "artwork", null, new MockMultipartFile("file", name, "application/json", artwork.getBytes()), null, false).path("id").asText());
+                    awaitIdle(qa);
+                    qa.sendToPending(runs.get(runs.size() - 1));
+                }
+
+                signIn("operator@example.test", "ROLE_ADMIN");
+                fake.status = 403;
+                assertEquals(3, qa.pendingNotices().path("items").size(), "When the bucket cannot be reached, the list stays as it was");
+                fake.status = 200;
+                fake.items.removeIf(item -> item.name().equals("Artwork/Pending/removed.json"));
+                fake.items.removeIf(item -> item.name().equals("Artwork/Pending/replaced.json"));
+                fake.add("Artwork/Pending/replaced.json", "[]", 5);
+                assertEquals(3, qa.pendingNotices().path("items").size(), "Each file is looked up at most once a minute");
+
+                // The Pending listing shows both changes at once.
+                var listed = qa.sources("check", "pending");
+                assertEquals(List.of("kept.json", "replaced.json"), listed.stream().map(source -> source.path("name").asText()).toList());
+                assertFalse(listed.get(1).has("sent"), "The replacement is not the file the portal sent");
+                var notices = qa.pendingNotices();
+                assertEquals(List.of(runs.get(2)), notices.path("items").findValuesAsText("runId"));
+                assertEquals(1, notices.path("unread").asInt());
+                var removed = qa.runDetails(runs.get(0)).path("pending");
+                assertEquals("GONE", removed.path("status").asText(), removed.toString());
+                assertEquals("removed", removed.path("goneReason").asText());
+                assertFalse(removed.path("goneAt").asText().isEmpty());
+                assertEquals("replaced", qa.runDetails(runs.get(1)).path("pending").path("goneReason").asText());
+                assertEquals("READY", qa.runDetails(runs.get(2)).path("pending").path("status").asText());
+
+                // Without a listing, the bell's own lookup finds a file gone since it was sent.
+                signIn("analyst@example.test", "ROLE_QA");
+                String late = qa.create("input", "artwork", null, new MockMultipartFile("file", "late.json", "application/json", artwork.getBytes()), null, false).path("id").asText();
+                awaitIdle(qa);
+                qa.sendToPending(late);
+                fake.items.removeIf(item -> item.name().equals("Artwork/Pending/late.json"));
+                signIn("operator@example.test", "ROLE_ADMIN");
+                assertEquals(List.of(runs.get(2)), qa.pendingNotices().path("items").findValuesAsText("runId"));
+                assertEquals("GONE", qa.runDetails(late).path("pending").path("status").asText());
             } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
         }
     }
@@ -906,9 +964,8 @@ class QaServiceTest {
                 assertEquals(limited, finalEntry.path("sotRunId").asText(), "Load only relies on the SOT check of the run that sent the file to Pending");
                 assertEquals("WARNING", finalEntry.path("sotStatus").asText());
                 assertEquals(2, finalEntry.path("records").asInt());
-                assertTrue(fake.item("Watch/Pending/limited.json").isPresent(), "The Pending copy stays");
-                assertEquals("LOADED", qa.sources("load", "pending").stream().filter(source -> source.path("name").asText().equals("limited.json"))
-                        .findFirst().orElseThrow().path("sent").path("status").asText());
+                assertTrue(fake.item("Watch/Pending/limited.json").isEmpty(), "Moved: the Pending copy is removed");
+                assertTrue(qa.sources("load", "pending").stream().noneMatch(source -> source.path("name").asText().equals("limited.json")));
 
                 // Load only checks no SOT rules, so an upload is never offered, and neither is a Pending file whose bytes changed.
                 String upload = qa.create("load", "all", null, new MockMultipartFile("file", "load.json", "application/json", watches.getBytes()), null, false).path("id").asText();
@@ -925,7 +982,11 @@ class QaServiceTest {
                 var refused = qa.runDetails(changed).path("sendOffer");
                 assertFalse(refused.path("available").asBoolean(), refused.toString());
                 assertTrue(refused.path("reason").asText().contains("changed since " + later), refused.toString());
-                assertTrue(qa.pendingNotices().path("items").findValuesAsText("runId").contains(later), "Other bytes do not mark the sent file as loaded");
+                // Other bytes do not mark the sent file as loaded; the file that replaced it takes it off the admins' list.
+                var laterEntry = qa.runDetails(later).path("pending");
+                assertEquals("GONE", laterEntry.path("status").asText(), laterEntry.toString());
+                assertEquals("replaced", laterEntry.path("goneReason").asText());
+                assertFalse(qa.pendingNotices().path("items").findValuesAsText("runId").contains(later));
                 assertTrue(qa.getRun(changed).path("logs").toString().contains("not marked as loaded"), qa.getRun(changed).path("logs").toString());
             } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
         }
@@ -960,6 +1021,7 @@ class QaServiceTest {
                 assertEquals("PASSED", sent.path("sotStatus").asText());
                 assertEquals(3, sent.path("acceptedFindings").path("groups").asInt());
                 assertEquals("RUN-SENDER1", sent.path("acceptedFindings").path("runId").asText(), "The decisions saved when the file went to Pending");
+                assertTrue(fake.item("Jet/Pending/jets.json").isEmpty(), "Moved: the Pending copy is removed");
 
                 // A Full pipeline run of the Final_Dataset copy passes SOT with the same decisions.
                 String again = qa.create("check", "jet", qa.sources("check", "final").get(0).path("id").asText(), null, null, false).path("id").asText();
@@ -968,6 +1030,86 @@ class QaServiceTest {
                 assertEquals(3, run.path("inheritedIgnoreCount").asInt(), run.path("logs").toString());
                 assertTrue(Files.isRegularFile(temporary.resolve("runtime").resolve(again).resolve("review/inherited-ignores.json")));
                 assertTrue(run.path("logs").toString().contains("QA accepted on RUN-SENDER1, which this file passed SOT with when it was sent to Final_Dataset"), run.path("logs").toString());
+            } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
+        }
+    }
+
+    @Test void movingAPendingFileAlwaysLeavesItInFinalDatasetAndRemovesOnlyTheLoadedBytes() throws Exception {
+        var previous = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        String cards = "[{\"ID\":\"c1\",\"asset_type\":\"Card\"}]";
+        try (var fake = new FakeSourceBucket(); var close = new ServiceCloser(service(PENDING_BRIDGE))) {
+            fake.add("Card/Pending/cards.json", cards, 7).add("Card/Pending/swapped.json", cards, 8);
+            QaService qa = close.value;
+            qa.setSourceBucket(fake.client(true));
+            try {
+                signIn("operator@example.test", "ROLE_ADMIN");
+                java.util.function.Function<String, String> source = name -> {
+                    try { return qa.sources("check", "pending").stream().filter(s -> s.path("name").asText().equals(name)).findFirst().orElseThrow().path("id").asText(); }
+                    catch (java.io.IOException e) { throw new java.io.UncheckedIOException(e); }
+                };
+                java.util.function.Supplier<List<String>> finals = () -> fake.items.stream().map(FakeSourceBucket.Item::name).filter(name -> name.startsWith("Card/Final_Dataset/")).sorted().toList();
+                // Two Full pipeline runs load the same Pending file.
+                String first = qa.create("check", "card", source.apply("cards.json"), null, null, false).path("id").asText();
+                awaitIdle(qa);
+                String second = qa.create("check", "card", source.apply("cards.json"), null, null, false).path("id").asText();
+                awaitIdle(qa);
+                var offer = qa.runDetails(first).path("sendOffer");
+                assertTrue(offer.path("fromPending").asBoolean(), offer.toString());
+                assertFalse(offer.has("finalUri"), "Nothing copied yet");
+                assertEquals("gs://example-data/Card/Pending/cards.json", offer.path("pendingUri").asText());
+
+                // Cloud Storage refuses the delete: the copy is made and recorded, and the run still offers the move.
+                fake.deleteStatus = 403;
+                var refused = assertThrows(ResponseStatusException.class, () -> qa.sendToFinalDataset(first));
+                assertEquals(HttpStatus.CONFLICT, refused.getStatusCode());
+                assertTrue(refused.getReason().contains("Storage Object User"), refused.getReason());
+                assertEquals(List.of("Card/Final_Dataset/cards.json"), finals.get());
+                assertTrue(fake.item("Card/Pending/cards.json").isPresent());
+                var finish = qa.runDetails(first).path("sendOffer");
+                assertTrue(finish.path("fromPending").asBoolean(), finish.toString());
+                assertEquals("gs://example-data/Card/Final_Dataset/cards.json", finish.path("finalUri").asText());
+                assertFalse(qa.getRun(first).has("pendingCopy"));
+
+                // Finishing it checks the copy in the bucket, finds it unchanged, and only removes the Pending file.
+                fake.deleteStatus = 0;
+                assertEquals("REMOVED", qa.sendToFinalDataset(first).path("pendingCopy").path("status").asText());
+                assertTrue(fake.item("Card/Pending/cards.json").isEmpty());
+                assertEquals(List.of("Card/Final_Dataset/cards.json"), finals.get(), "The copy still there is not made twice");
+                assertFalse(qa.runDetails(first).has("sendOffer"));
+                assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class, () -> qa.sendToFinalDataset(first)).getStatusCode());
+
+                // Someone deletes the Final_Dataset file. The other run's move must still leave the file in Final_Dataset:
+                // the portal's record that those bytes were sent there is not proof that they still are.
+                fake.items.removeIf(item -> item.name().equals("Card/Final_Dataset/cards.json"));
+                var other = qa.sendToFinalDataset(second);
+                assertEquals("gs://example-data/Card/Final_Dataset/cards.json", other.path("finalDataset").path("uri").asText());
+                assertEquals(cards, new String(fake.item("Card/Final_Dataset/cards.json").orElseThrow().body()));
+                assertEquals("ABSENT", other.path("pendingCopy").path("status").asText(), "The Pending file was already gone");
+
+                // A copy made earlier but deleted since is made again before the Pending file is removed.
+                String third = qa.create("check", "card", source.apply("swapped.json"), null, null, false).path("id").asText();
+                awaitIdle(qa);
+                fake.deleteStatus = 403;
+                assertThrows(ResponseStatusException.class, () -> qa.sendToFinalDataset(third));
+                fake.deleteStatus = 0;
+                fake.items.removeIf(item -> item.name().equals("Card/Final_Dataset/swapped.json"));
+                var again = qa.sendToFinalDataset(third);
+                assertEquals("REMOVED", again.path("pendingCopy").path("status").asText(), again.path("logs").toString());
+                assertTrue(fake.item("Card/Final_Dataset/swapped.json").isPresent(), "Added again");
+                assertTrue(again.path("logs").toString().contains("is no longer in Final_Dataset with the bytes this run loaded, so the file is added again"), again.path("logs").toString());
+
+                // A Pending file replaced after it was loaded holds other bytes: the loaded file goes to Final_Dataset, the other stays.
+                fake.add("Card/Pending/late.json", cards.replace("c1", "c3"), 30);
+                String late = qa.create("check", "card", source.apply("late.json"), null, null, false).path("id").asText();
+                awaitIdle(qa);
+                fake.items.removeIf(item -> item.name().equals("Card/Pending/late.json"));
+                fake.add("Card/Pending/late.json", "[{\"ID\":\"c9\",\"asset_type\":\"Card\"}]", 99);
+                var kept = qa.sendToFinalDataset(late);
+                assertEquals("KEPT", kept.path("pendingCopy").path("status").asText(), kept.path("logs").toString());
+                assertEquals(cards.replace("c1", "c3"), new String(fake.item("Card/Final_Dataset/late.json").orElseThrow().body()), "The bytes this run loaded");
+                assertTrue(fake.item("Card/Pending/late.json").isPresent(), "Other bytes are never removed");
+                assertFalse(kept.has("sendOffer"));
+                assertTrue(kept.path("logs").toString().contains("no longer holds the bytes this run loaded"), kept.path("logs").toString());
             } finally { org.springframework.security.core.context.SecurityContextHolder.setContext(previous); }
         }
     }

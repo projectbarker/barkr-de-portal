@@ -22,13 +22,14 @@ public class ActivityLog {
         actions.put("RUN_STARTED", "Pipeline started"); actions.put("RUN_RERUN", "Pipeline rerun");
         actions.put("RUN_RESUMED", "Pipeline resumed"); actions.put("RUN_CANCELLED", "Pipeline cancelled");
         actions.put("RUN_SENT_TO_PENDING", "Sent to Pending"); actions.put("RUN_SENT_TO_FINAL_DATASET", "Sent to Final_Dataset");
+        actions.put("RUN_MOVED_TO_FINAL_DATASET", "Moved to Final_Dataset");
         actions.put("FINDINGS_IGNORED", "Findings ignored"); actions.put("FINDINGS_RESTORED", "Findings restored");
         actions.put("FINDINGS_UPDATED", "Findings update attempted"); actions.put("CORRECTIONS_SAVED", "Corrections saved");
         actions.put("USER_CREATED", "User created"); actions.put("USER_UPDATED", "User access updated");
         ACTIONS = Collections.unmodifiableMap(actions);
     }
     private static final Set<String> DETAIL_KEYS = Set.of("mode", "asset", "limit", "balanced", "parentRunId", "correctionRevision",
-            "stage", "column", "reportId", "savedFields", "revision", "targetUser", "previousRole", "role", "previousEnabled", "enabled", "requestId");
+            "stage", "column", "reportId", "savedFields", "revision", "targetUser", "previousRole", "role", "previousEnabled", "enabled", "requestId", "pendingCopy");
     private static final ThreadLocal<ObjectNode> CURRENT = new ThreadLocal<>();
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(ActivityLog.class);
     private final ObjectMapper json;

@@ -13,7 +13,9 @@ interface Run {
   completedAt?: string; error?: string; limit?: number; balanced: boolean; fileBytes?: number; fileSha256?: string; sourceUri?: string;
   /** SOT & JSON QA: records per asset type in the whole file, and whether (or why not) it can go to a Pending folder. */
   fileAssets?: Record<string, number>; pending?: SentFile; finalDataset?: SentFile;
-  sendOffer?: {available: boolean; target: 'Pending' | 'Final_Dataset'; asset?: string; folder?: string; fromPending?: boolean; reason?: string};
+  sendOffer?: SendOffer;
+  /** What moving the file to Final_Dataset did to the Pending file this run loaded. */
+  pendingCopy?: PendingCopy;
   stateSaveWarning?: string;
   lastProgressAt?: string; lastEventAt?: string;
   progress?: {stage: string; processed?: number; total?: number; unit?: string; updatedAt: string};
@@ -32,9 +34,15 @@ interface ActivityEvent {id: string; at: string; user: string; role: string; act
 interface ActivityData {rows: ActivityEvent[]; total: number; page: number; pages: number; pageSize: number; actions: {value: string; label: string}[]; warning?: string;}
 /** A JSON file in Cloud Storage, <Asset>/Final_Dataset/<name> or <Asset>/Pending/<name> (Existing files on the Run page). */
 interface Source { id: string; name: string; bytes: number; asset: string; uri: string; updated?: string; sent?: SentFile; }
-/** A file sent to <Asset>/Pending/ after its SOT validation passed. LOADED once a run has loaded the whole file. */
+/** A file sent to <Asset>/Pending/ after its SOT validation passed. LOADED once a run has loaded the whole file; GONE once the bucket no longer holds it as sent. */
 /** A file the portal sent to a Pending or Final_Dataset folder. sotRunId names the run whose SOT check it passed, when not runId. */
-interface SentFile { uri: string; name: string; asset: string; bytes: number; records: number; runId: string; sotRunId?: string; sentBy: string; sentAt: string; sotStatus: string; sourceId: string; status?: 'READY' | 'LOADED'; loadedRunId?: string; loadedBy?: string; loadedAt?: string; acceptedFindings?: {groups: number; runId: string}; }
+/**
+ * Where a finished run's file can go. From Pending, Final_Dataset is a move (`fromPending`): added to Final_Dataset, then
+ * removed from Pending; `finalUri` names a copy an unfinished move already made.
+ */
+interface SendOffer {available: boolean; target: 'Pending' | 'Final_Dataset'; asset?: string; folder?: string; fromPending?: boolean; pendingUri?: string; finalUri?: string; reason?: string;}
+interface PendingCopy {uri: string; finalUri: string; status: 'REMOVED' | 'ABSENT' | 'KEPT'; by?: string; at?: string;}
+interface SentFile { uri: string; name: string; asset: string; bytes: number; records: number; runId: string; sotRunId?: string; sentBy: string; sentAt: string; sotStatus: string; sourceId: string; status?: 'READY' | 'LOADED' | 'GONE'; goneReason?: 'removed' | 'replaced'; goneAt?: string; loadedRunId?: string; loadedBy?: string; loadedAt?: string; acceptedFindings?: {groups: number; runId: string}; movedFrom?: string; movedTo?: string; }
 /** Admins: the files ready to push to the database, and how many arrived since this admin last opened the list. */
 interface PendingNotices { unread: number; items: SentFile[]; }
 interface ListingRow { rowNumber: number; recordId: string; asset: string; title: string; }
@@ -689,8 +697,8 @@ class QaReviewPage {
       </div></div>}
       @if (run.stateSaveWarning) {<div class="sot-warning-notice" role="status"><ui-icon name="warning"/><div><strong>Run status saving</strong><p>{{run.stateSaveWarning}}</p></div></div>}
       @if (run.finalDataset || run.pending; as sent) {<div class="pending-notice sent" role="status"><span class="pending-notice-icon" aria-hidden="true"><ui-icon name="check"/></span><div><strong>{{sentTitle(sent)}}</strong><p class="pending-uri">{{sent.uri}}</p><small>{{sentNote(run, sent)}}</small></div></div>}
-      @else if (run.sendOffer; as offer) {
-        @if (offer.available) {<div class="pending-notice"><span class="pending-notice-icon" aria-hidden="true"><ui-icon name="upload"/></span><div><strong>{{offer.target === 'Final_Dataset' ? 'Every record is in the database' : 'SOT validation passed' + (sotWarnings(run) ? ' with warnings' : '')}}</strong>@if (offer.target === 'Final_Dataset') {<p>Send the file to <span class="pending-uri">{{offer.folder}}</span> to keep it with the files already in the database.@if (offer.fromPending) { Its Pending copy stays, marked loaded.}</p>} @else {<p>Send this file to <span class="pending-uri">{{offer.folder}}</span> so an admin can push it to the database. The admins are notified.</p>}</div><button type="button" class="button primary small" [disabled]="sending()" (click)="send(run, offer.target)"><ui-icon name="upload"/> {{sending() ? 'Sending…' : 'Send to ' + offer.target}}</button></div>}
+      @if (run.sendOffer; as offer) {
+        @if (offer.available) {<div class="pending-notice"><span class="pending-notice-icon" aria-hidden="true"><ui-icon name="upload"/></span><div><strong>{{offer.target === 'Final_Dataset' ? 'Every record is in the database' : 'SOT validation passed' + (sotWarnings(run) ? ' with warnings' : '')}}</strong>@if (offer.fromPending) {<p>Move the file from <span class="pending-uri">{{offer.pendingUri}}</span> to <span class="pending-uri">{{offer.folder}}</span>, with the files already in the database: it is added there, then removed from Pending.@if (offer.finalUri) { Its copy <span class="pending-uri">{{offer.finalUri}}</span> is checked first and added again if it is gone.}</p>} @else if (offer.target === 'Final_Dataset') {<p>Send the file to <span class="pending-uri">{{offer.folder}}</span> to keep it with the files already in the database.</p>} @else {<p>Send this file to <span class="pending-uri">{{offer.folder}}</span> so an admin can push it to the database. The admins are notified.</p>}</div><button type="button" class="button primary small" [disabled]="sending()" (click)="send(run, offer.target)"><ui-icon name="upload"/> {{sendLabel(offer)}}</button></div>}
         @else {<div class="pending-notice muted" role="note"><span class="pending-notice-icon" aria-hidden="true"><ui-icon name="info"/></span><div><strong>This file cannot go to {{offer.target}}</strong><p>{{offer.reason}}</p></div></div>}
       }
       <div class="log-header"><h3 class="log-title"><button type="button" class="log-toggle" [attr.aria-expanded]="logsOpenFor() === run.id" [attr.aria-controls]="'execution-logs-' + run.id" (click)="toggleLogs(run.id)"><span>Execution logs</span><span class="log-status">{{p.activeRun(run) ? p.online() ? 'Updating live' : 'Updates paused' : 'Execution finished'}} <span class="tiny-dot" [class.green]="p.activeRun(run) && p.online()"></span></span><ui-icon class="qa-review-caret" name="chevron"/></button></h3></div>
@@ -795,20 +803,34 @@ class RunMonitor {
   sotWarnings(run: Run) { return run.stages.some(stage => stage.id === 'sot' && stage.status === 'WARNING'); }
   sentTitle(sent: SentFile) {
     return sent.uri.includes('/Final_Dataset/') ? 'In Final_Dataset, loaded to the database'
-      : sent.status === 'LOADED' ? 'In Pending, loaded to the database' : 'In Pending, ready to push to the database';
+      : sent.status === 'LOADED' ? 'In Pending, loaded to the database'
+      : sent.status === 'GONE' ? 'No longer in Pending' : 'In Pending, ready to push to the database';
   }
   /** Who sent the file and what happened to it since: notified admins, or loaded by this run or a later one, and what QA accepted. */
   sentNote(run: Run, sent: SentFile) {
     const date = (value?: string) => value ? new Date(value).toLocaleString('en-US', {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'}) : '';
     const parts = ['Sent by ' + this.p.userLabel(sent.sentBy) + ' on ' + date(sent.sentAt) + '.'];
-    if (sent.uri.includes('/Final_Dataset/')) parts.push('This run loaded every record' + (sent.sotRunId ? ' of the file that passed SOT in ' + sent.sotRunId : '') + '.');
+    if (sent.uri.includes('/Final_Dataset/')) parts.push('This run loaded every record' + (sent.sotRunId ? ' of the file that passed SOT in ' + sent.sotRunId : '') + '.'
+      + (run.pendingCopy ? ' ' + this.pendingCopyNote(run.pendingCopy) : ''));
+    else if (sent.status === 'GONE') parts.push((sent.goneReason === 'replaced' ? 'Another file has since replaced it in Pending' : 'It was later removed from Pending outside the portal')
+      + (sent.goneAt ? ' (noticed ' + date(sent.goneAt) + ')' : '') + ', so it is off the admins\' ready list.');
     else if (sent.status !== 'LOADED') parts.push('The admins were notified.');
     else if (sent.loadedRunId === run.id) parts.push('This run loaded every record, so the admins were not asked to push it.');
     else parts.push('Loaded by ' + (sent.loadedRunId ?? 'a later run') + (sent.loadedAt ? ' on ' + date(sent.loadedAt) : '') + '.');
     if (sent.acceptedFindings?.groups) parts.push('The ' + sent.acceptedFindings.groups + ' SOT finding ' + (sent.acceptedFindings.groups === 1 ? 'group QA accepted goes' : 'groups QA accepted go') + ' with it.');
     return parts.join(' ');
   }
-  /** Sends the run's file to the folder the server offered: Pending (the admins are notified) or Final_Dataset. */
+  /** What happened to the Pending file when this run moved it to Final_Dataset. */
+  pendingCopyNote(copy: PendingCopy) {
+    return copy.status === 'REMOVED' ? 'Moved from ' + copy.uri + ', which is no longer in Pending.'
+      : copy.status === 'ABSENT' ? copy.uri + ' was already gone from Pending.'
+      : copy.uri + ' stays in Pending: it no longer holds the bytes this run loaded.';
+  }
+  sendLabel(offer: SendOffer) {
+    if (offer.fromPending) return this.sending() ? 'Moving…' : 'Move to Final_Dataset';
+    return this.sending() ? 'Sending…' : 'Send to ' + offer.target;
+  }
+  /** Sends the run's file to the folder the server offered: Pending (the admins are notified) or Final_Dataset (from Pending, a move). */
   async send(run: Run, target: 'Pending' | 'Final_Dataset') {
     if (this.sending()) return;
     this.sending.set(true);
@@ -895,7 +917,8 @@ class RunPage {
     const sot = 'SOT ' + (sent.sotStatus === 'WARNING' ? 'passed with warnings' : 'passed') + ' in ' + (sent.sotRunId || sent.runId);
     if (source.uri.includes('/Final_Dataset/')) return 'Loaded in ' + sent.runId + ' and sent by ' + this.p.userLabel(sent.sentBy) + '. ' + sot + '.';
     const verified = sot + ', sent by ' + this.p.userLabel(sent.sentBy) + '.';
-    return sent.status === 'LOADED' ? 'Loaded in ' + sent.loadedRunId + ' by ' + this.p.userLabel(sent.loadedBy) + '. ' + verified : 'Ready to push to the database. ' + verified;
+    // A loaded file waits for the run that loaded it to move it to Final_Dataset.
+    return sent.status === 'LOADED' ? 'Loaded in ' + sent.loadedRunId + ' by ' + this.p.userLabel(sent.loadedBy) + '; move it to Final_Dataset from that run. ' + verified : 'Ready to push to the database. ' + verified;
   }
   get samplingOptions() { return [{value: 'all', label: 'All matching listings'}, {value: 'limit', label: 'Specify number of listings'}, this.mode === 'database' ? {value: 'balanced', label: '50 per asset, balanced by auction house'} : {value: 'selected', label: 'Choose individual listings'}]; }
   p = inject(Portal); router = inject(Router); route = inject(ActivatedRoute); assets = ASSETS; mode = this.p.isAdmin() ? 'check' : 'input'; asset = 'all'; sourceMode = 'upload'; sourceId = ''; sampling = 'all'; limit = 50; dragging = false;

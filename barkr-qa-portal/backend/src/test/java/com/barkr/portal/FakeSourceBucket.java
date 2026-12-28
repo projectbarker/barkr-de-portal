@@ -18,8 +18,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * A local stand-in for the parts of the Cloud Storage JSON API that {@link SourceBucket} uses: paged listing by prefix
- * (with the "/" delimiter leaving out subfolders), media downloads by generation and media uploads that honour
- * {@code ifGenerationMatch=0}. Tokens name their scope, so tests can tell reads from writes.
+ * (with the "/" delimiter leaving out subfolders), media downloads by generation, media uploads that honour
+ * {@code ifGenerationMatch=0}, one object's metadata (with its CRC32C and MD5) and deletes that honour
+ * {@code ifGenerationMatch}. Tokens name their scope, so tests can tell reads from writes.
  */
 final class FakeSourceBucket implements AutoCloseable {
     static final String BUCKET = "example-data";
@@ -30,6 +31,8 @@ final class FakeSourceBucket implements AutoCloseable {
     final List<String> requests = new CopyOnWriteArrayList<>();
     /** When not 200, every request answers with this status. */
     volatile int status = 200;
+    /** When not 0, deletes alone answer with this status (as when the portal may read and add but not remove). */
+    volatile int deleteStatus = 0;
     private long nextGeneration = 1000;
     private final HttpServer server;
     private final ObjectMapper json = new ObjectMapper();
@@ -50,7 +53,28 @@ final class FakeSourceBucket implements AutoCloseable {
         requests.add(exchange.getRequestMethod() + " " + uri + " " + exchange.getRequestHeaders().getFirst("Authorization"));
         if (status != 200) { respond(exchange, status, "{}".getBytes(StandardCharsets.UTF_8)); return; }
         Map<String, String> query = query(uri.getRawQuery());
-        String path = uri.getRawPath(), download = "/download/storage/v1/b/" + BUCKET + "/o/";
+        String path = uri.getRawPath(), download = "/download/storage/v1/b/" + BUCKET + "/o/", object = "/storage/v1/b/" + BUCKET + "/o/";
+        if (path.startsWith(object)) {
+            String name = URLDecoder.decode(path.substring(object.length()), StandardCharsets.UTF_8);
+            Optional<Item> item = item(name);
+            if (exchange.getRequestMethod().equals("DELETE")) {
+                if (deleteStatus != 0) respond(exchange, deleteStatus, "{}".getBytes(StandardCharsets.UTF_8));
+                else if (item.isEmpty()) respond(exchange, 404, "{}".getBytes(StandardCharsets.UTF_8));
+                else if (query.containsKey("ifGenerationMatch") && !query.get("ifGenerationMatch").equals(String.valueOf(item.get().generation()))) respond(exchange, 412, "{}".getBytes(StandardCharsets.UTF_8));
+                else { items.remove(item.get()); exchange.sendResponseHeaders(204, -1); exchange.close(); }
+                return;
+            }
+            if (item.isEmpty()) { respond(exchange, 404, "{}".getBytes(StandardCharsets.UTF_8)); return; }
+            byte[] body = item.get().body();
+            var crc = new java.util.zip.CRC32C(); crc.update(body);
+            String md5;
+            try { md5 = Base64.getEncoder().encodeToString(java.security.MessageDigest.getInstance("MD5").digest(body)); }
+            catch (java.security.NoSuchAlgorithmException e) { throw new IOException(e); }
+            respond(exchange, 200, json.writeValueAsBytes(json.createObjectNode().put("name", name).put("size", String.valueOf(body.length))
+                    .put("generation", String.valueOf(item.get().generation())).put("md5Hash", md5)
+                    .put("crc32c", Base64.getEncoder().encodeToString(java.nio.ByteBuffer.allocate(4).putInt((int) crc.getValue()).array()))));
+            return;
+        }
         if (path.equals("/upload/storage/v1/b/" + BUCKET + "/o") && exchange.getRequestMethod().equals("POST") && "media".equals(query.get("uploadType"))) {
             String name = query.get("name");
             byte[] body = exchange.getRequestBody().readAllBytes();
