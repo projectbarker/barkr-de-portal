@@ -45,6 +45,9 @@ public class QaService {
     /** Runs whose file is being sent to Pending right now, so a second click cannot send it twice. */
     /** Runs whose file is being sent to the bucket right now. */
     private final Set<String> bucketSends = new HashSet<>();
+    /** When each ready Pending file was last looked up in the bucket, so the bell's refreshes cost at most one lookup a minute each. */
+    private final Map<String, Long> readyChecked = new ConcurrentHashMap<>();
+    private static final long READY_CHECK_MILLIS = 60_000;
     private final Map<String, ObjectNode> runs = new LinkedHashMap<>();
     private final Map<String, Path> reportPaths = new ConcurrentHashMap<>();
     private final Map<String, String> reportRuns = new ConcurrentHashMap<>();
@@ -380,6 +383,14 @@ public class QaService {
             default -> throw error(HttpStatus.BAD_REQUEST, "Unknown source folder.");
         };
         List<SourceBucket.SourceObject> objects = sourceObjects(bucketFolder);
+        if (bucketFolder.equals(SourceBucket.PENDING) && RunVisibility.canViewUnowned()) {
+            // The whole Pending listing is at hand: a ready file missing from it, or listed as another generation, is looked
+            // up by itself (a file sent while the listing ran is not in it), and leaves the bell's list if it is gone.
+            Map<String, Long> listed = new HashMap<>();
+            for (var object : objects) listed.put(sourceBucket.uri(object), object.generation());
+            for (ObjectNode entry : sentFiles.ready())
+                if (!Objects.equals(listed.get(entry.path("uri").asText()), entry.path("generation").asLong())) checkReady(entry);
+        }
         Map<String, ObjectNode> sent = objects.isEmpty() ? Map.of() : sentFiles.latestByUri();
         List<ObjectNode> result = new ArrayList<>();
         for (var object : objects) {
@@ -422,17 +433,21 @@ public class QaService {
      * <ul>
      * <li>Final_Dataset: a run that loaded every record of a file that passed SOT. That is a Full pipeline run, or a Full
      *     pipeline or Load only run on a file the portal sent to Pending (Load only checks no SOT, so it relies on the SOT
-     *     pass recorded when the file was sent, and only for the same bytes). The Pending copy stays, marked loaded.</li>
+     *     pass recorded when the file was sent, and only for the same bytes). A file from Pending is moved
+     *     ({@code fromPending}): added to Final_Dataset, then removed from Pending. The offer stays until both are done,
+     *     so a move whose removal failed can be finished ({@code finalUri} names the copy already made).</li>
      * <li>Pending: a SOT &amp; JSON QA or Full pipeline run whose SOT passed (warnings allowed, the same gate as loading)
      *     but that did not load every record.</li>
      * </ul>
      * A file goes to one asset type's folder, so it must hold one asset type. Null when the run is not one that could be
-     * sent: still running, SOT did not pass, a Load only run of any other file, or already sent.
+     * sent: still running, SOT did not pass, a Load only run of any other file, or already sent (and, from Pending, moved).
      */
     private ObjectNode sendOffer(ObjectNode run) {
         String mode = run.path("mode").asText();
-        if (!TERMINAL.contains(run.path("status").asText()) || run.has("pending") || run.has("finalDataset")) return null;
+        if (!TERMINAL.contains(run.path("status").asText()) || run.has("pending")) return null;
         boolean loaded = loadedWholeFile(run);
+        // Sent, or moved: its copy is in Final_Dataset and the Pending file was dealt with.
+        if (run.has("finalDataset") && (run.has("pendingCopy") || !fromPending(run))) return null;
         ObjectNode verified = null;
         if (mode.equals("load")) {
             verified = loaded ? sentPendingEntry(run) : null;
@@ -463,7 +478,10 @@ public class QaService {
         ObjectNode offer = json.createObjectNode().put("available", asset != null).put("target", folder);
         if (asset == null) return offer.put("reason", reason);
         offer.put("asset", asset).put("folder", sourceBucket.folderUri(asset, folder));
-        if (folder.equals(SourceBucket.FINAL) && fromPending(run)) offer.put("fromPending", true);
+        if (folder.equals(SourceBucket.FINAL) && fromPending(run)) {
+            offer.put("fromPending", true).put("pendingUri", run.path("sourceUri").asText());
+            if (run.has("finalDataset")) offer.put("finalUri", run.path("finalDataset").path("uri").asText());
+        }
         return offer;
     }
 
@@ -471,7 +489,10 @@ public class QaService {
     @org.springframework.security.access.prepost.PreAuthorize("@pipelineAccess.mayRun(@qaService.runModeForAuthorization(#id), authentication)")
     public ObjectNode sendToPending(String id) throws IOException { return send(id, SourceBucket.PENDING); }
 
-    /** Sends a file that passed SOT and whose every record this run loaded to its asset type's Final_Dataset folder. */
+    /**
+     * Sends a file that passed SOT and whose every record this run loaded to its asset type's Final_Dataset folder. A file
+     * that came from Pending is moved: added to Final_Dataset, then removed from Pending.
+     */
     @org.springframework.security.access.prepost.PreAuthorize("@pipelineAccess.mayRun(@qaService.runModeForAuthorization(#id), authentication)")
     public ObjectNode sendToFinalDataset(String id) throws IOException { return send(id, SourceBucket.FINAL); }
 
@@ -484,21 +505,26 @@ public class QaService {
      * decisions go with the file, so a run that checks it from the bucket applies the same ones.
      */
     private ObjectNode send(String id, String folder) throws IOException {
-        String asset, sha256, by = RunVisibility.signedIn() ? RunVisibility.authentication().getName() : "";
+        String asset, sha256, pendingUri, earlierCopy, by = RunVisibility.signedIn() ? RunVisibility.authentication().getName() : "";
         Path input, accepted;
         ObjectNode verified, carried;
+        boolean moving;
         synchronized (this) {
             ObjectNode run = requireRun(id);
             ActivityLog.run(run);
-            ObjectNode already = run.has("finalDataset") ? (ObjectNode) run.path("finalDataset") : run.has("pending") ? (ObjectNode) run.path("pending") : null;
-            if (already != null) throw error(HttpStatus.CONFLICT, "This file is already in " + already.path("uri").asText() + ".");
             ObjectNode offer = sendOffer(run);
+            moving = offer != null && offer.path("fromPending").asBoolean();
+            ObjectNode already = run.has("finalDataset") ? (ObjectNode) run.path("finalDataset") : run.has("pending") ? (ObjectNode) run.path("pending") : null;
+            // Only an unfinished move goes on after a copy was made.
+            if (already != null && !moving) throw error(HttpStatus.CONFLICT, "This file is already in " + already.path("uri").asText() + ".");
             if (offer == null || !offer.path("target").asText().equals(folder)) throw error(HttpStatus.CONFLICT, folder.equals(SourceBucket.PENDING)
                     ? "Only a finished SOT & JSON QA or Full pipeline run whose SOT validation passed, and that did not load every record, can send its file to Pending."
                     : "Only a run that loaded every record of a file whose SOT validation passed can send it to Final_Dataset.");
             if (!offer.path("available").asBoolean()) throw error(HttpStatus.CONFLICT, offer.path("reason").asText());
             input = retainedInput(id);
             if (input == null) throw error(HttpStatus.CONFLICT, "The retained source file is unavailable.");
+            pendingUri = run.path("sourceUri").asText("");
+            earlierCopy = run.has("finalDataset") ? run.path("finalDataset").path("uri").asText() : null;
             accepted = runtime.resolve(id).resolve("review/inherited-ignores.json");
             if (!run.has("inheritedIgnoreCount")) accepted = null;
             else if (!Files.isRegularFile(accepted, LinkOption.NOFOLLOW_LINKS))
@@ -510,41 +536,93 @@ public class QaService {
             asset = offer.path("asset").asText();
             sha256 = run.path("fileSha256").asText("");
             ActivityLog.detail("asset", asset);
+            if (moving) ActivityLog.action("RUN_MOVED_TO_FINAL_DATASET");
         }
         try {
-            if (sha256.isBlank()) sha256 = fileDigest(input);
-            // Kept before the upload: a file in the bucket never lacks the decisions its SOT pass relied on.
-            if (accepted != null) sentFiles.saveAcceptedFindings(id, accepted);
-            String name = input.getFileName().toString();
-            var object = sourceBucket.add(asset, folder, name, input);
-            if (object == null) object = sourceBucket.add(asset, folder, name.replaceFirst("(?i)\\.json$", "") + "_" + id + ".json", input);
-            if (object == null) throw error(HttpStatus.CONFLICT, sourceBucket.folderUri(asset, folder) + " already holds " + name + " and a copy named after this run. Refresh the run to check whether it was sent.");
-            synchronized (this) {
-                ObjectNode run = runs.get(id);
-                long records = 0;
-                if (verified != null) records = verified.path("records").asLong();
-                else for (JsonNode count : run.path("fileAssets")) records += count.asLong();
-                String uri = sourceBucket.uri(object), at = Instant.now().toString();
-                ObjectNode sent = json.createObjectNode().put("uri", uri).put("name", object.fileName()).put("asset", asset).put("bytes", object.bytes())
-                        .put("generation", object.generation()).put("sourceId", sourceId(object)).put("records", records).put("runId", id)
-                        .put("fileSha256", sha256).put("sentBy", by).put("sentAt", at)
-                        .put("sotStatus", verified != null ? verified.path("sotStatus").asText() : stageStatus(run, "sot"));
-                // The run whose SOT check the file passed, when it is not this one (a Load only run of a Pending file).
-                if (verified != null) sent.put("sotRunId", verified.path("sotRunId").asText(verified.path("runId").asText()));
-                if (accepted != null) sent.putObject("acceptedFindings").put("groups", run.path("inheritedIgnoreCount").asInt()).put("runId", id);
-                else if (carried != null) sent.set("acceptedFindings", carried.deepCopy());
-                if (folder.equals(SourceBucket.FINAL)) sent.put("status", "LOADED").put("loadedRunId", id).put("loadedBy", run.path("startedBy").asText(""))
-                        .put("loadedAt", run.path("completedAt").asText(at));
-                sentFiles.add(sent);
-                run.set(folder.equals(SourceBucket.FINAL) ? "finalDataset" : "pending", sentFiles.latestByUri().getOrDefault(uri, sent));
-                log(run, folder.equals(SourceBucket.PENDING) ? "Sent to " + uri + " for loading. The admins were notified."
-                        : "Sent to " + uri + ", with the files already in the database." + (fromPending(run) ? " The Pending copy stays, marked loaded." : ""));
-                int groups = sent.path("acceptedFindings").path("groups").asInt();
-                if (groups > 0) log(run, "The " + groups + " accepted SOT finding groups go with it: a run that checks it from " + folder + " applies them.");
-                persist(run);
+            // The file is always put in Final_Dataset first. A copy this run made before counts only while the bucket
+            // still holds it, unchanged; the portal's own records are never taken as proof.
+            String finalUri = earlierCopy != null && sourceBucket.holds(sourceBucket.objectName(earlierCopy), input) ? earlierCopy : null;
+            if (finalUri == null) {
+                if (earlierCopy != null) note(id, earlierCopy + " is no longer in Final_Dataset with the bytes this run loaded, so the file is added again.");
+                finalUri = copyToBucket(id, folder, asset, sha256, input, accepted, verified, carried, by);
             }
+            // Recorded before the removal: if the removal fails, the run still offers to finish the move.
+            if (moving) removePendingCopy(id, pendingUri, finalUri, input, by);
         } finally { synchronized (this) { bucketSends.remove(id); } }
         return runDetails(id);
+    }
+
+    private synchronized void note(String id, String message) throws IOException {
+        ObjectNode run = runs.get(id);
+        log(run, message);
+        persist(run);
+    }
+
+    /** Adds the run's copy to {@code <Asset>/<folder>/} and records it on the run and in the sent files; returns its URI. */
+    private String copyToBucket(String id, String folder, String asset, String sha256, Path input, Path accepted, ObjectNode verified, ObjectNode carried, String by) throws IOException {
+        if (sha256.isBlank()) sha256 = fileDigest(input);
+        // Kept before the upload: a file in the bucket never lacks the decisions its SOT pass relied on.
+        if (accepted != null) sentFiles.saveAcceptedFindings(id, accepted);
+        String name = input.getFileName().toString();
+        var object = sourceBucket.add(asset, folder, name, input);
+        if (object == null) object = sourceBucket.add(asset, folder, name.replaceFirst("(?i)\\.json$", "") + "_" + id + ".json", input);
+        if (object == null) throw error(HttpStatus.CONFLICT, sourceBucket.folderUri(asset, folder) + " already holds " + name + " and a copy named after this run. Refresh the run to check whether it was sent.");
+        synchronized (this) {
+            ObjectNode run = runs.get(id);
+            long records = 0;
+            if (verified != null) records = verified.path("records").asLong();
+            else for (JsonNode count : run.path("fileAssets")) records += count.asLong();
+            String uri = sourceBucket.uri(object), at = Instant.now().toString();
+            ObjectNode sent = json.createObjectNode().put("uri", uri).put("name", object.fileName()).put("asset", asset).put("bytes", object.bytes())
+                    .put("generation", object.generation()).put("sourceId", sourceId(object)).put("records", records).put("runId", id)
+                    .put("fileSha256", sha256).put("sentBy", by).put("sentAt", at)
+                    .put("sotStatus", verified != null ? verified.path("sotStatus").asText() : stageStatus(run, "sot"));
+            // The run whose SOT check the file passed, when it is not this one (a Load only run of a Pending file).
+            if (verified != null) sent.put("sotRunId", verified.path("sotRunId").asText(verified.path("runId").asText()));
+            if (accepted != null) sent.putObject("acceptedFindings").put("groups", run.path("inheritedIgnoreCount").asInt()).put("runId", id);
+            else if (carried != null) sent.set("acceptedFindings", carried.deepCopy());
+            if (folder.equals(SourceBucket.FINAL)) sent.put("status", "LOADED").put("loadedRunId", id).put("loadedBy", run.path("startedBy").asText(""))
+                    .put("loadedAt", run.path("completedAt").asText(at));
+            sentFiles.add(sent);
+            run.set(folder.equals(SourceBucket.FINAL) ? "finalDataset" : "pending", sentFiles.latestByUri().getOrDefault(uri, sent));
+            log(run, folder.equals(SourceBucket.PENDING) ? "Sent to " + uri + " for loading. The admins were notified."
+                    : (fromPending(run) ? "Copied to " : "Sent to ") + uri + ", with the files already in the database.");
+            int groups = sent.path("acceptedFindings").path("groups").asInt();
+            if (groups > 0) log(run, "The " + groups + " accepted SOT finding groups go with it: a run that checks it from " + folder + " applies them.");
+            persist(run);
+            return uri;
+        }
+    }
+
+    /**
+     * The second half of a move: removes the Pending file this run loaded, now that its file is in Final_Dataset
+     * ({@code finalUri}). {@link SourceBucket#removePending} removes it only while it holds the bytes this run loaded. When
+     * Cloud Storage refuses or does not answer, nothing is recorded, so the run keeps offering to finish the move. A file
+     * already gone from Pending (ABSENT) is not an error: the move only had to put it in Final_Dataset.
+     */
+    private void removePendingCopy(String id, String pendingUri, String finalUri, Path input, String by) throws IOException {
+        String name = sourceBucket.objectName(pendingUri);
+        if (name == null) throw error(HttpStatus.CONFLICT, pendingUri + " is not in the bucket this portal uses now, so it stays where it is.");
+        SourceBucket.Removal removal = sourceBucket.removePending(name, input);
+        synchronized (this) {
+            ObjectNode run = runs.get(id);
+            String at = Instant.now().toString();
+            run.putObject("pendingCopy").put("uri", pendingUri).put("finalUri", finalUri).put("status", removal.name()).put("by", by).put("at", at);
+            if (removal != SourceBucket.Removal.KEPT) {
+                try {
+                    sentFiles.markMoved(pendingUri, finalUri, by, at);
+                    ObjectNode entry = sentFiles.latestByUri().get(finalUri);
+                    if (entry != null && run.has("finalDataset")) run.set("finalDataset", entry);
+                } catch (IOException e) { log(run, "The move is done, but the portal's list of sent files could not record it."); }
+            }
+            log(run, switch (removal) {
+                case REMOVED -> "Removed " + pendingUri + ". The file is now in " + finalUri + " only.";
+                case ABSENT -> pendingUri + " was already gone from Pending. The file is in " + finalUri + ".";
+                case KEPT -> pendingUri + " no longer holds the bytes this run loaded, so it stays in Pending.";
+            });
+            ActivityLog.detail("pendingCopy", removal.name());
+            persist(run);
+        }
     }
 
     /**
@@ -580,13 +658,42 @@ public class QaService {
         return RunVisibility.authentication().getName();
     }
 
-    /** Admins: the files waiting in Pending folders, newest first, and how many arrived since this admin last looked. */
+    /**
+     * Admins: the files waiting in Pending folders, newest first, and how many arrived since this admin last looked. Only
+     * files the bucket still holds as they were sent: each is looked up at most once a minute, and one removed or replaced
+     * outside the portal leaves the list. When the bucket cannot be reached, the list stays as it was.
+     */
     public ObjectNode pendingNotices() throws IOException {
         String admin = adminName();
+        if (sourceBucket != null) {
+            long now = System.currentTimeMillis();
+            for (ObjectNode entry : sentFiles.ready()) {
+                Long last = readyChecked.get(entry.path("uri").asText());
+                if (last == null || now - last >= READY_CHECK_MILLIS) checkReady(entry);
+            }
+        }
         ObjectNode result = json.createObjectNode().put("unread", sentFiles.unread(admin));
         ArrayNode items = result.putArray("items");
         sentFiles.ready().forEach(items::add);
         return result;
+    }
+
+    /**
+     * Looks a ready file up in the bucket and marks it GONE when no file has its name any more, or another generation does.
+     * A file in another bucket than the one configured, or a lookup that fails, leaves the entry as it is.
+     */
+    private void checkReady(ObjectNode entry) throws IOException {
+        String uri = entry.path("uri").asText();
+        String name = sourceBucket.objectName(uri);
+        if (name == null) return;
+        readyChecked.put(uri, System.currentTimeMillis());
+        Long generation;
+        try { generation = sourceBucket.generation(name); }
+        catch (RuntimeException unreachable) { return; } // Looked up again on a later refresh.
+        if (generation != null && (!entry.has("generation") || generation == entry.path("generation").asLong())) return;
+        String reason = generation == null ? "removed" : "replaced";
+        if (sentFiles.markGone(uri, entry.path("generation").asLong(), reason, Instant.now().toString()))
+            LOG.info("{} is no longer in the bucket as {} sent it ({}), so it left the admins' ready list.", uri, entry.path("runId").asText(), reason);
     }
 
     public ObjectNode markPendingNoticesRead() throws IOException {
@@ -608,7 +715,7 @@ public class QaService {
         }
         try {
             if (sentFiles.markLoaded(uri, run.path("id").asText(), run.path("startedBy").asText(""), run.path("completedAt").asText(Instant.now().toString())))
-                log(run, "Marked " + uri + " as loaded. It stays in Pending and leaves the admins' ready-to-push list.");
+                log(run, "Marked " + uri + " as loaded, so it leaves the admins' ready-to-push list.");
         } catch (IOException e) { log(run, "The data is loaded, but " + uri + " could not be marked as loaded in the portal."); }
     }
 

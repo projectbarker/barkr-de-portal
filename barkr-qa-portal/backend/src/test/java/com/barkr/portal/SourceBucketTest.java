@@ -135,6 +135,68 @@ class SourceBucketTest {
         }
     }
 
+    @Test void removesOnlyAPendingFileThatHoldsTheLoadedBytesAtTheCheckedGeneration() throws Exception {
+        try (var fake = new FakeSourceBucket()) {
+            fake.add("Card/Pending/cards.json", "[{\"ID\":\"c1\"}]", 7).add("Card/Pending/other.json", "[{\"ID\":\"c2\"}]", 8)
+                .add("Card/Final_Dataset/cards.json", "[{\"ID\":\"c1\"}]", 9);
+            var bucket = fake.client(false);
+            Path loaded = Files.writeString(temporary.resolve("cards.json"), "[{\"ID\":\"c1\"}]");
+
+            assertEquals(SourceBucket.Removal.KEPT, bucket.removePending("Card/Pending/other.json", loaded), "Other bytes stay");
+            assertTrue(fake.item("Card/Pending/other.json").isPresent());
+            assertEquals(SourceBucket.Removal.REMOVED, bucket.removePending("Card/Pending/cards.json", loaded));
+            assertTrue(fake.item("Card/Pending/cards.json").isEmpty());
+            String delete = fake.requests.get(fake.requests.size() - 1);
+            assertTrue(delete.startsWith("DELETE /storage/v1/b/example-data/o/Card%2FPending%2Fcards.json?ifGenerationMatch=7 "), delete);
+            assertTrue(delete.endsWith(" Bearer write-token"), delete);
+            assertEquals(SourceBucket.Removal.ABSENT, bucket.removePending("Card/Pending/cards.json", loaded));
+
+            // Final_Dataset files, other folders and other asset types are never removed: refused before any request.
+            int before = fake.requests.size();
+            for (String name : List.of("Card/Final_Dataset/cards.json", "Card/Other/cards.json", "Boat/Pending/cards.json", "Card/Pending/../Final_Dataset/cards.json", "Card/Pending/sub/cards.json"))
+                assertThrows(IllegalArgumentException.class, () -> bucket.removePending(name, loaded), name);
+            assertEquals(before, fake.requests.size());
+            assertTrue(fake.item("Card/Final_Dataset/cards.json").isPresent());
+
+            // The hosted portal says which grant is missing.
+            fake.add("Card/Pending/cards.json", "[{\"ID\":\"c1\"}]", 10);
+            fake.deleteStatus = 403;
+            var hosted = assertThrows(ResponseStatusException.class, () -> fake.client(true).removePending("Card/Pending/cards.json", loaded));
+            assertTrue(hosted.getReason().contains("Storage Object User"), hosted.getReason());
+            var local = assertThrows(ResponseStatusException.class, () -> bucket.removePending("Card/Pending/cards.json", loaded));
+            assertTrue(local.getReason().contains("gcloud auth application-default login"), local.getReason());
+            assertTrue(fake.item("Card/Pending/cards.json").isPresent());
+        }
+    }
+
+    @Test void holdsChecksTheBucketItselfForTheExactBytes() throws Exception {
+        try (var fake = new FakeSourceBucket()) {
+            fake.add("Card/Final_Dataset/cards.json", "[{\"ID\":\"c1\"}]", 7).add("Card/Final_Dataset/other.json", "[{\"ID\":\"c2\"}]", 8);
+            var bucket = fake.client(false);
+            Path loaded = Files.writeString(temporary.resolve("cards.json"), "[{\"ID\":\"c1\"}]");
+            assertTrue(bucket.holds("Card/Final_Dataset/cards.json", loaded));
+            assertFalse(bucket.holds("Card/Final_Dataset/other.json", loaded), "Other bytes");
+            assertFalse(bucket.holds("Card/Final_Dataset/gone.json", loaded), "No such file");
+            assertFalse(bucket.holds(null, loaded), "Another bucket's URI");
+            assertTrue(fake.requests.get(fake.requests.size() - 1).endsWith(" Bearer read-token"), "Checking only reads");
+            assertNull(bucket.objectName("gs://other-bucket/Card/Final_Dataset/cards.json"));
+            assertEquals("Card/Final_Dataset/cards.json", bucket.objectName("gs://example-data/Card/Final_Dataset/cards.json"));
+        }
+    }
+
+    @Test void comparesBytesByCrc32cAndMd5AsCloudStorageReportsThem() throws Exception {
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        Path file = Files.writeString(temporary.resolve("a.json"), "hello");
+        // gsutil hash -h of "hello": crc32c 9a71bb4c, md5 5d41402abc4b2a76b9719d911017c592.
+        String crc = "mnG7TA==", md5 = "XUFAKrxLKna5cZ2REBfFkg==";
+        assertTrue(SourceBucket.sameBytes(json.readTree("{\"size\":\"5\",\"crc32c\":\"" + crc + "\",\"md5Hash\":\"" + md5 + "\"}"), file));
+        assertTrue(SourceBucket.sameBytes(json.readTree("{\"size\":\"5\",\"crc32c\":\"" + crc + "\"}"), file), "Composite objects have no MD5");
+        assertFalse(SourceBucket.sameBytes(json.readTree("{\"size\":\"5\",\"crc32c\":\"AAAAAA==\",\"md5Hash\":\"" + md5 + "\"}"), file));
+        assertFalse(SourceBucket.sameBytes(json.readTree("{\"size\":\"5\",\"crc32c\":\"" + crc + "\",\"md5Hash\":\"AAAAAAAAAAAAAAAAAAAAAA==\"}"), file));
+        assertFalse(SourceBucket.sameBytes(json.readTree("{\"size\":\"6\",\"crc32c\":\"" + crc + "\"}"), file));
+        assertFalse(SourceBucket.sameBytes(json.readTree("{\"size\":\"5\"}"), file), "No checksum, no removal");
+    }
+
     @Test void rejectsAnInvalidBucketName() {
         assertThrows(IllegalArgumentException.class, () -> new SourceBucket("../other", java.net.URI.create("http://127.0.0.1/"), scope -> "t", false));
     }

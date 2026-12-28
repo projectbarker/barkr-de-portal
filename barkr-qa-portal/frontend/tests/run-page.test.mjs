@@ -377,7 +377,7 @@ test('the Pending folder lists files that passed SOT, marks each ready or loaded
   page.sourceId = 'pending-a';
   assert.equal(page.sourceNote(), pending[0].uri);
   assert.equal(page.sentFileNote(pending[0]), 'Ready to push to the database. SOT passed with warnings in RUN-SOT1, sent by analyst.');
-  assert.equal(page.sentFileNote(pending[1]), 'Loaded in RUN-LOAD by admin. SOT passed in RUN-SOT0, sent by analyst.');
+  assert.equal(page.sentFileNote(pending[1]), 'Loaded in RUN-LOAD by admin; move it to Final_Dataset from that run. SOT passed in RUN-SOT0, sent by analyst.');
   assert.match(page.sentFileNote(pending[2]), /Not sent from the portal/);
   // A file the portal sent to Final_Dataset: the run that loaded it, and where its SOT check passed.
   const loadedFile = {id: 'final-a', name: 'lots_RUN-LOAD.json', bytes: 2097152, asset: 'artwork', uri: 'gs://barkr-proprietary-data/Artwork/Final_Dataset/lots_RUN-LOAD.json',
