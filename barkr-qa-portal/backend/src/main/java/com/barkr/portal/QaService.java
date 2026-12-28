@@ -563,9 +563,13 @@ public class QaService {
         if (sha256.isBlank()) sha256 = fileDigest(input);
         // Kept before the upload: a file in the bucket never lacks the decisions its SOT pass relied on.
         if (accepted != null) sentFiles.saveAcceptedFindings(id, accepted);
-        String name = input.getFileName().toString();
+        String name = input.getFileName().toString(), runName = name.replaceFirst("(?i)\\.json$", "") + "_" + id + ".json";
+        // Final_Dataset holds each loaded file once: a name taken by exactly these bytes is this file, so it is used as it is.
+        boolean found = false;
         var object = sourceBucket.add(asset, folder, name, input);
-        if (object == null) object = sourceBucket.add(asset, folder, name.replaceFirst("(?i)\\.json$", "") + "_" + id + ".json", input);
+        if (object == null && folder.equals(SourceBucket.FINAL)) found = (object = sourceBucket.same(asset, folder, name, input)) != null;
+        if (object == null) object = sourceBucket.add(asset, folder, runName, input);
+        if (object == null && folder.equals(SourceBucket.FINAL)) found = (object = sourceBucket.same(asset, folder, runName, input)) != null;
         if (object == null) throw error(HttpStatus.CONFLICT, sourceBucket.folderUri(asset, folder) + " already holds " + name + " and a copy named after this run. Refresh the run to check whether it was sent.");
         synchronized (this) {
             ObjectNode run = runs.get(id);
@@ -583,9 +587,12 @@ public class QaService {
             else if (carried != null) sent.set("acceptedFindings", carried.deepCopy());
             if (folder.equals(SourceBucket.FINAL)) sent.put("status", "LOADED").put("loadedRunId", id).put("loadedBy", run.path("startedBy").asText(""))
                     .put("loadedAt", run.path("completedAt").asText(at));
+            // Already there with the same bytes, not added by this run: sentBy/sentAt record who confirmed it, and when.
+            if (found) sent.put("alreadyThere", true);
             sentFiles.add(sent);
             run.set(folder.equals(SourceBucket.FINAL) ? "finalDataset" : "pending", sentFiles.latestByUri().getOrDefault(uri, sent));
             log(run, folder.equals(SourceBucket.PENDING) ? "Sent to " + uri + " for loading. The admins were notified."
+                    : found ? uri + " already holds these exact bytes, so it is used and no second copy is added."
                     : (fromPending(run) ? "Copied to " : "Sent to ") + uri + ", with the files already in the database.");
             int groups = sent.path("acceptedFindings").path("groups").asInt();
             if (groups > 0) log(run, "The " + groups + " accepted SOT finding groups go with it: a run that checks it from " + folder + " applies them.");
