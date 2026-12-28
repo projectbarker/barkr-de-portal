@@ -254,4 +254,6 @@ test('the sent note says whether admins were asked to push the file, or which ru
   assert.equal(monitor.sentTitle(final), 'In Final_Dataset, loaded to the database');
   assert.match(monitor.sentNote(run, final), /^Sent by analyst on Dec 2[45], .+\. This run loaded every record\.$/);
   assert.match(monitor.sentNote(run, {...final, sotRunId: 'RUN-SOT'}), /This run loaded every record of the file that passed SOT in RUN-SOT\.$/);
+  // The same bytes were already in Final_Dataset under that name: no second copy, and the note does not claim a send.
+  assert.match(monitor.sentNote(run, {...final, alreadyThere: true}), /^The file was already there with these exact bytes, so no second copy was added \(checked by analyst on Dec 2[45], .+\)\. This run loaded every record\.$/);
 });

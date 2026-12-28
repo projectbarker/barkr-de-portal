@@ -42,7 +42,7 @@ interface Source { id: string; name: string; bytes: number; asset: string; uri: 
  */
 interface SendOffer {available: boolean; target: 'Pending' | 'Final_Dataset'; asset?: string; folder?: string; fromPending?: boolean; pendingUri?: string; finalUri?: string; reason?: string;}
 interface PendingCopy {uri: string; finalUri: string; status: 'REMOVED' | 'ABSENT' | 'KEPT'; by?: string; at?: string;}
-interface SentFile { uri: string; name: string; asset: string; bytes: number; records: number; runId: string; sotRunId?: string; sentBy: string; sentAt: string; sotStatus: string; sourceId: string; status?: 'READY' | 'LOADED' | 'GONE'; goneReason?: 'removed' | 'replaced'; goneAt?: string; loadedRunId?: string; loadedBy?: string; loadedAt?: string; acceptedFindings?: {groups: number; runId: string}; movedFrom?: string; movedTo?: string; }
+interface SentFile { uri: string; name: string; asset: string; bytes: number; records: number; runId: string; sotRunId?: string; sentBy: string; sentAt: string; sotStatus: string; sourceId: string; status?: 'READY' | 'LOADED' | 'GONE'; goneReason?: 'removed' | 'replaced'; goneAt?: string; loadedRunId?: string; loadedBy?: string; loadedAt?: string; acceptedFindings?: {groups: number; runId: string}; movedFrom?: string; movedTo?: string; alreadyThere?: boolean; }
 /** Admins: the files ready to push to the database, and how many arrived since this admin last opened the list. */
 interface PendingNotices { unread: number; items: SentFile[]; }
 interface ListingRow { rowNumber: number; recordId: string; asset: string; title: string; }
@@ -809,7 +809,9 @@ class RunMonitor {
   /** Who sent the file and what happened to it since: notified admins, or loaded by this run or a later one, and what QA accepted. */
   sentNote(run: Run, sent: SentFile) {
     const date = (value?: string) => value ? new Date(value).toLocaleString('en-US', {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'}) : '';
-    const parts = ['Sent by ' + this.p.userLabel(sent.sentBy) + ' on ' + date(sent.sentAt) + '.'];
+    const parts = [sent.alreadyThere
+      ? 'The file was already there with these exact bytes, so no second copy was added (checked by ' + this.p.userLabel(sent.sentBy) + ' on ' + date(sent.sentAt) + ').'
+      : 'Sent by ' + this.p.userLabel(sent.sentBy) + ' on ' + date(sent.sentAt) + '.'];
     if (sent.uri.includes('/Final_Dataset/')) parts.push('This run loaded every record' + (sent.sotRunId ? ' of the file that passed SOT in ' + sent.sotRunId : '') + '.'
       + (run.pendingCopy ? ' ' + this.pendingCopyNote(run.pendingCopy) : ''));
     else if (sent.status === 'GONE') parts.push((sent.goneReason === 'replaced' ? 'Another file has since replaced it in Pending' : 'It was later removed from Pending outside the portal')
