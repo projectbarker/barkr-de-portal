@@ -45,6 +45,29 @@ test('QA users see only non-writing workflows and cannot submit a forged write m
   assert.match(page.error(), /Administrator access/); assert.equal(requests.length, 0);
 });
 
+test('QA defaults to SOT only, validates the whole file and never checks the database', async () => {
+  const requests = [];
+  const {page, databaseChecks} = setup(async (url, options) => {
+    requests.push({url, body: options?.body});
+    return {id: 'RUN-SOT', status: 'QUEUED'};
+  }, false, {status: {reachable: false, receivedAt: Date.now()}});
+  assert.equal(page.workflowTitle(), 'SOT only');
+  assert.equal(page.workflowSteps().join(','), 'Read JSON,SOT validation,Reports');
+  page.sampling = 'limit'; page.limit = 1; page.asset = 'watch';
+  assert.equal(page.selectionLabel(), 'Entire file');
+  assert.equal(page.actionLabel(), 'Run SOT only');
+  page.validateFile(new File(['[]'], 'sot.json', {type: 'application/json'}));
+  await page.submit();
+  assert.equal(databaseChecks.length, 0);
+  const body = requests.find(request => request.url === '/runs').body;
+  assert.equal(body.get('mode'), 'input');
+  assert.equal(body.get('asset'), 'all');
+  for (const field of ['limit', 'balanced', 'selectedRows']) assert.equal(body.has(field), false);
+  page.chooseMode('database');
+  assert.equal(page.workflowTitle(), 'Database QA');
+  assert.ok(page.workflowSteps().includes('Database QA'));
+});
+
 test('opens new executions in Run Details instead of showing results on Run Pipeline', async () => {
   const {page, portal, navigation} = setup(async () => ({id: 'RUN-NEW', status: 'QUEUED'}));
   portal.selected.set({id: 'RUN-OLDER', status: 'FAILED'});

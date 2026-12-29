@@ -20,7 +20,7 @@ class LiveProgressTest {
         if (!Files.isRegularFile(python)) python = Path.of("../.venv/bin/python").toAbsolutePath().normalize();
         var qa = new QaService(json, project.toString(), root.resolve("runtime").toString(), bridge.toString(), python.toString(), 30, 1024);
         try {
-            String id = qa.create("input", "watch", null, new MockMultipartFile("file", "fixture.json", "application/json", "[]".getBytes()), null, false).path("id").asText();
+            String id = qa.create("check", "watch", null, new MockMultipartFile("file", "fixture.json", "application/json", "[]".getBytes()), null, false).path("id").asText();
             for (int i = 0; i < 100 && !qa.getRun(id).path("progress").path("stage").asText().equals("sot"); i++) Thread.sleep(50);
             assertEquals("sot", qa.getRun(id).path("progress").path("stage").asText());
             var live = qa.runDetails(id).path("live");

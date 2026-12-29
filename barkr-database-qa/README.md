@@ -120,10 +120,10 @@ Run QA from JSON files in `input/` and generate reports:
 python main.py
 ```
 
-With no command-line options, the CLI asks for a QA mode. Choose Input JSON QA to keep using `input/`, Check JSON → Cloud Database QA to compare expected records in `check/` with Cloud SQL, Database QA to inspect records discovered in Cloud SQL, or Exit. The check mode offers Artwork, Card, Watch, and All; the other existing modes retain their asset choices.
+With no command-line options, the CLI asks for a QA mode. Choose Input JSON QA to keep using `input/`, Check JSON â†’ Cloud Database QA to compare expected records in `check/` with Cloud SQL, Database QA to inspect records discovered in Cloud SQL, or Exit. The check mode offers Artwork, Card, Watch, and All; the other existing modes retain their asset choices.
 
 `Google Cloud` means the Cloud SQL PostgreSQL database configured in `.env`. It discovers
-already-loaded records through the updated `AssetProcessing → AssetListing → SaleEvent` path for Artwork, Watch, Jewelry, and Card, and through the legacy processing/listing/event path for other supported assets,
+already-loaded records through the updated `AssetProcessing â†’ AssetListing â†’ SaleEvent` path for Artwork, Watch, Jewelry, and Card, and through the legacy processing/listing/event path for other supported assets,
 so no matching file is required in `input/`. Cloud QA runs read-only integrity, field,
 foreign-key, relationship, and duplicate queries. Because the original JSON is unavailable,
 its reports set `source_json_available` to `false` and do not claim a source-value comparison.
@@ -310,7 +310,7 @@ QA; they do not archive a full source file after processing only a sample.
 ### CarV2 input loading
 
 Car input loading and post-push QA follow `carprocess.xlsx`, sheet `CarV2`,
-rows 2–101: 100 database mappings and 54 source features. Regenerate only these
+rows 2â€“101: 100 database mappings and 54 source features. Regenerate only these
 rules with `python scripts/align_car_process_rules.py PATH_TO_carprocess.xlsx`.
 Car uses `Source` / `SaleEvent` / `AssetListing`, the price array in `AssetPrice`,
 and `AssetProcessing.json_id` to associate records with `CarFeatures`.
@@ -355,7 +355,7 @@ Source / AssetType / Location -> SaleEvent -> AssetListing
 The JSON record `ID` is read from `AssetProcessing.json_id`. Artwork feature rows reference `AssetListing.asset_listing_id`; `ArtworkMedium` is reached through `ArtworkMaterial.medium_id`. The Artwork Cloud QA discovery and focused readback use this path. Other asset types retain their existing legacy paths.
 
 Artwork input loading now follows `Artwork Process (1).xlsx`, sheet `ArtworkV2`,
-rows 2–72. The verified SQL and `sql/schema.sql` contain all 16 mapped tables and
+rows 2â€“72. The verified SQL and `sql/schema.sql` contain all 16 mapped tables and
 71 mapped columns. The menu and seed/verify mode selection are unchanged. Keep
 `REQUIRE_FULL_SCHEMA=true` (the default) to use the verified schema with this loader.
 With `APP_ENV=local` and `ALLOW_LOCAL_SEED=true`, explicitly request insertion
@@ -529,31 +529,97 @@ python scripts/sync_jewelry_process.py "C:\path\Jewelry (2).xlsx"
 
 ## Updated Card schema
 
-Card QA uses the generalized path:
+Card QA and CLI loading use `AssetProcessing -> AssetListing -> SaleEvent`.
+`CardFeatures` links to every player through `CardFeaturesPlayer` and every
+league/team tuple through `CardFeaturesLeagueTeam -> CardLeagueTeam`.
 
-```text
-Source / AssetType / Location -> SaleEvent -> AssetListing
-                                      |-> AssetPrice -> PricingType / Currency
-                                      |-> AssetProcessing -> DataSource
-                                      \-> CardFeatures -> CardPlayer / Sport / LeagueTeam / CardEvent / CardManufacturer / CardAutograph / CardGrading
-```
+Player and team inputs may be strings or lists of strings. Loaders trim and
+deduplicate them, preserving source order with positions starting at 1. QA
+resolves every link and compares the ordered values and count, so missing, extra,
+reordered or changed values fail. Every individual value retains its varchar
+length and type checks. Other lookups resolve their full tuples. Numeric grading
+scores serialize deterministically to text. Required boolean values are never
+invented, and each price object is loaded and verified independently.
 
-Compound lookups use the complete tuples for `LeagueTeam`, `CardManufacturer`, `CardAutograph`, and `CardGrading`. A player or team value may be a scalar or a one-element list; larger lists fail QA because each feature row has one FK. Grading scores convert deterministically to text, and `serial_number` is stored as TEXT. The required `CardAutograph` relationship fails QA when its metadata is absent; no placeholder is created. Each `asset_price[]` element corresponds to an `AssetPrice` row, and `push_date` is generated at ingestion. The optional `src/local_loader.py` still uses the legacy Card relationship path. The pasted schema notes don’t define the detailed columns inside each price object, so per-element amount validation remains pending the workbook mapping.
+For existing databases that still use `LeagueTeam` and scalar Card feature FKs,
+the portal/dispatcher loader and database QA detect and use that layout. Strings
+and one-distinct-value lists fit without a migration; multiple distinct values
+fail rather than being truncated. Database QA resolves the actual legacy table
+and direct FKs. Database QA recognizes the portal loaders' documented
+null/blank-to-`N/A` conversion for their explicit text destinations. Such a
+readback passes storage-fidelity checks, with the original missing source value
+and conversion retained in the report. It does not establish the missing
+business information as known.
 
 ## Updated Memorabilia schema
 
-Memorabilia QA uses the generalized relationship path:
+The user-approved missing-string policy (2026-12-29) applies to Card and
+Memorabilia in both SOT and local JSON QA: declared text fields accept JSON
+`null` or the literal `"N/A"`, including text options and scalar player/team
+values. Supplied values still undergo their normal validation, and JSON keys
+must remain present. This policy does not extend to UUID identifiers, asset
+routing, dates, numeric fields, booleans or non-string list members. Regenerated
+mappings retain the workbook datatypes and record this explicit policy in
+`missing_value`. Original uploads and database values are not rewritten.
+For Card/Memorabilia `AssetListing.description_block`, database QA recognizes
+the loaders' documented trimming of leading/trailing whitespace. It compares the
+stored value with the trimmed source, retains both original values, and records
+`comparison_method=DOCUMENTED_TEXT_TRIM` plus the normalized expected value in
+storage-conversion evidence. Internal whitespace, punctuation, case, changed
+content, missing/duplicate rows and query errors retain their existing checks.
+Card/Memorabilia JSON option checks use their own asset rules, so a shared field
+name such as `condition` does not inherit Watch's controlled vocabulary. Explicit
+table-level rules still apply.
 
+Memorabilia uses `AssetProcessing -> AssetListing -> SaleEvent`, with
+`MemorabiliaFeatures` linked to `MemorabiliaType` and the sports, automotive and
+pop culture feature branches. `year_of_issuance` accepts SQL NULL. All three
+branch references and their typed flags retain the supplied loader's requirements;
+inactive-category `N/A` text does not become an invented boolean.
+
+Both collectible CLI loaders now use generalized listings and update records by
+JSON ID while retaining feature IDs. Portal loaders keep their separate duplicate
+skip policy and documented required-text fallback. The CLI preserves its NULL
+policy and does not create all-null lookup rows.
+
+Readback for every asset type applies the text fallback (`src/missing_text_policy.py`)
+only after resolving a valid foreign key or an existing direct row. It accepts the
+exact stored `N/A` only where that asset's portal loader writes it for missing
+required text (a test loads a record with every such field null and pins the list);
+nullable text, integers, dates, booleans and other assets' columns do not inherit
+it. Watch, Jewelry and Artwork-unit lookups accept that `N/A` row as well as the
+CLI's NULL reference; any other placeholder row still fails. A GPU `system_type`
+stored as `N/A` for a missing source value gets the GPUV2 rule for a missing value
+(not verifiable), exactly as NULL does. Price rows keep their own checks, so a
+missing currency or pricing type inside `asset_price` is still reported.
+Missing rows, orphan references, duplicates and wrong source values still fail.
+CSV/evidence rows keep the raw expected and actual values, with
+`comparison_method=DOCUMENTED_REQUIRED_TEXT_FALLBACK` and
+`source_evidence.source_value_missing=true`. Native JSON checks also include
+`storage_conversion`. Source-free database discovery continues to verify
+relationship integrity without claiming that source values were available.
+
+The supplied process workbooks describe the previous schema. Their original
+instructions and hashes are retained in the regenerated mappings, with explicit
+v2 overrides from `Database_Updated_barkr-unified-db-v2.sql`. Its columns were
+checked against the configured staging database in a read-only audit on
+2026-12-29. The SOT SQL reference uses that supplied schema; the verified CLI
+schema imports its Card/Memorabilia definitions while keeping other legacy assets.
+Fresh Card schemas omit the old scalar player/team columns and use ordered links
+with cascading deletion from the Card feature row. Memorabilia requires its
+listing and category references and permits an unknown year.
+
+Only legacy databases need the explicit
+[Card/Memorabilia migration](sql/migrations/README.md). A database already using
+the complete v2 layout needs no migration. Updating application/reference files
+never changes the configured database. Schema/mapping synchronization is file-only:
+
+```sh
+python scripts/sync_collectible_schema.py /path/to/Database_Updated_barkr-unified-db-v2.sql
+python scripts/sync_collectible_process.py /path/to/Card.xlsx --asset Card
+python scripts/sync_collectible_process.py /path/to/Memorobila.xlsx --asset Memorabilia
+python scripts/write_sot_feature_rules_reference.py --asset Card --asset Memorabilia
 ```
-Source / AssetType / Location -> SaleEvent -> AssetListing
-                                      |-> AssetPrice -> PricingType / Currency
-                                      |-> AssetProcessing -> DataSource
-                                      \-> MemorabiliaFeatures -> MemorabiliaType and category feature branch
-```
-
-The manifest includes `MemorabiliaType` and the normalized sports, automotive, and pop culture subtype tables. `LeagueTeam` and `SeriesRace` are matched by their complete value pairs. `asset_price[]` produces one `AssetPrice` row per item, with `push_date` generated at ingestion; the workbook notes do not specify the detailed price object fields, so amount validation remains pending.
-
-The workbook notes also make all three category branch FKs required while directing inactive category fields to contain `N/A`. Those requirements conflict because a required FK needs a real referenced row. The pipeline now records `MEMORABILIA-SCHEMA-CONFLICT-001` and fails Memorabilia QA until the schema/business rule is clarified. It does not convert `N/A` into a sentinel lookup row. The optional `src/local_loader.py` remains on its legacy path.
 
 ## Updated Jet schema
 
@@ -625,13 +691,13 @@ from `verified-barkr-database.sql` are `make_model_id`, `type_id`, `engine_id`,
 Memorabilia uses one root feature row with three normalized subtype branches:
 
 ```text
-AuctionSale -> AuctionLot -> MemorabiliaFeatures
+SaleEvent -> AssetListing -> MemorabiliaFeatures
                                 |-> general reference tables
                                 |-> MemorabiliaSportFeatures -> sport references
                                 |-> MemorabiliaAutomotiveFeature -> automotive references
                                 `-> MemorabiliaPopCultureFeatures -> pop-culture references
 
-AuctionLot ------------------------> LotProcessing (separate branch)
+AssetListing ----------------------> AssetProcessing (separate branch)
 ```
 
 `memorabilia_type` selects `Sports`, `Automotive`, or `Pop Culture`; it is not
@@ -943,12 +1009,12 @@ python src/load_qa_test_data.py C:\path\to\seed.json
 
 ### Verify and inspect in pgAdmin
 
-`src/verify_database.py` checks expected tables, reports row counts, checks for unvalidated foreign keys, and checks duplicate `LotProcessing.json_id` values. In pgAdmin, register a server with host `localhost`, port `5432`, username `postgres`, and the password from `.env`; then expand Databases → `barkr_qa` → Schemas → public → Tables.
+`src/verify_database.py` checks expected tables, reports row counts, checks for unvalidated foreign keys, and checks duplicate `LotProcessing.json_id` values. In pgAdmin, register a server with host `localhost`, port `5432`, username `postgres`, and the password from `.env`; then expand Databases â†’ `barkr_qa` â†’ Schemas â†’ public â†’ Tables.
 
 **Schema assumptions and limits:** `sql/schema.sql` preserves the exact identifiers and constraints in `verified-barkr-database.sql`, including quoted mixed-case names, because case folding them would break compatibility with that authoritative dump. The requested ERD image and dummy-data JSON were not available as files in this workspace, so no separate ERD-derived reinterpretation or fabricated seed rows are included.
 
 
-## Check JSON → Cloud Database QA
+## Check JSON â†’ Cloud Database QA
 
 Use `check/` for manually maintained expected/source JSON files whose records should already be present in Cloud SQL. This is a read-only verification workflow; it never passes these files to the database loader. Supported assets in this mode are Artwork, Card, and Watch. See [check/README.md](check/README.md) for the JSON shape and commands.
 

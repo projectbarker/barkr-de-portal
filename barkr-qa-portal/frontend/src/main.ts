@@ -11,7 +11,7 @@ interface UploadProgress {loaded: number; total?: number; complete: boolean;}
 interface Run {
   id: string; filename: string; mode: string; asset: string; status: string; startedAt: string; startedBy?: string;
   completedAt?: string; error?: string; limit?: number; balanced: boolean; fileBytes?: number; fileSha256?: string; sourceUri?: string;
-  /** SOT & JSON QA: records per asset type in the whole file, and whether (or why not) it can go to a Pending folder. */
+  /** SOT only: records per asset type in the whole file, and whether (or why not) it can go to a Pending folder. */
   fileAssets?: Record<string, number>; pending?: SentFile; finalDataset?: SentFile;
   sendOffer?: SendOffer;
   /** What moving the file to Final_Dataset did to the Pending file this run loaded. */
@@ -61,7 +61,7 @@ interface DatabaseSettings {host: string; port: number; database: string; user: 
 interface CloudSqlCatalog {project: string; instances: {name: string; region: string; connectionName: string; host: string}[]; instance: string; databases: string[]; users: {name: string; type: string}[];}
 const ASSETS = ['all', 'artwork', 'watch', 'jewelry', 'card', 'car', 'jet', 'memorabilia', 'gpu'];
 const isActive = (r: Run) => ['QUEUED', 'RUNNING'].includes(r.status);
-const modeLabel = (mode: string) => ({load: 'Load JSON to database', input: 'SOT & JSON QA', check: 'Full pipeline', database: 'Database QA'}[mode] || mode);
+const modeLabel = (mode: string) => ({load: 'Load JSON to database', input: 'SOT only', check: 'Full pipeline', database: 'Database QA'}[mode] || mode);
 /** Badge key for a run: its stored status, except that a failed run shows whether its checks found problems or its execution stopped. */
 const runStatus = (run: Run) => run.status !== 'FAILED' ? run.status : (run.outcome ? run.outcome === 'stopped' : !!run.error?.trim()) ? 'STOPPED' : 'FINDINGS';
 /** The name a file was sent to the bucket under. When that name was taken, QaService.send stored the copy as
@@ -859,6 +859,8 @@ class RunMonitor {
       @else {<div class="existing-source-folders" role="radiogroup" aria-label="Cloud Storage folder">@for (folder of folders; track folder.id) {<label class="folder-option" [class.current]="sourceFolder === folder.id"><input type="radio" name="sourceFolder" [value]="folder.id" [checked]="sourceFolder === folder.id" (change)="setSourceFolder(folder.id)"/><span>{{folder.label}}</span>@if (folder.id === 'pending' && readyCount()) {<span class="folder-count" [title]="readyCount() + ' ready to push'">{{readyCount()}}</span>}</label>}</div>
         <div class="existing-source"><ui-icon name="folder"/><div><ui-select inputId="source" name="sourceId" aria-label="JSON source file" [(ngModel)]="sourceId" (ngModelChange)="resetPreview()" [options]="sourceOptions"/><p class="existing-source-path" role="status">{{sourceNote()}}</p>@if (sourcesError()) {<p class="existing-source-error" role="alert"><ui-icon name="warning"/>{{sourcesError()}}</p>}@if (selectedSource(); as chosen) {@if (sentFileNote(chosen); as note) {<p class="existing-source-meta" [class.loaded]="chosen.sent?.status === 'LOADED'">{{note}}</p>}}</div></div>}
     }
+    @if (mode === 'input') {<p class="selection-help">SOT validates every record in the uploaded file. Database QA is a separate workflow for records already loaded into the database.</p>}
+    @else {
     <div class="form-section-heading scope-heading"><span>{{mode === 'database' ? '02' : '03'}}</span><div><h3>Define the listing scope</h3></div></div>
     <div class="configuration-grid"><div><label for="asset">Asset type</label><ui-select inputId="asset" name="asset" aria-label="Asset type" [ngModel]="asset" (ngModelChange)="changeAsset($event)" [options]="assetOptions"/></div><div><label for="sampling">{{writesDatabase() ? 'Listings to push' : 'Listings to check'}}</label><ui-select inputId="sampling" name="sampling" aria-label="Listing selection" [ngModel]="sampling" (ngModelChange)="selectionModeChanged($event)" [options]="samplingOptions"/></div>@if (sampling === 'limit') {<div><label for="limit">{{writesDatabase() ? 'Number of listings to push' : 'Number of listings to check'}}</label><input id="limit" name="limit" type="number" [(ngModel)]="limit" min="1" max="1000000" required/></div>} @else {<div class="environment-field"><label>Environment</label><span><ui-icon name="database"/> {{mode === 'input' ? 'Local JSON' : 'Configured PostgreSQL'}}</span></div>}</div>
     @if (sampling === 'limit') {<p class="selection-help">@if (mode === 'database') {Checks up to {{limit | number}} matching stored listings.} @else {Selects up to {{limit | number}} matching listings in source order.}@if (writesDatabase()) { Duplicate IDs are skipped and are not replaced with later listings.}</p>}
@@ -876,6 +878,7 @@ class RunMonitor {
       </section>
     }
 
+    }
     </fieldset>
     @if (uploadProgress(); as transfer) {
       <section class="json-upload-progress" [class.complete]="transfer.complete" aria-label="JSON upload progress">
@@ -889,9 +892,9 @@ class RunMonitor {
       </section>
     }
     @if (error()) {<div class="inline-error" role="alert"><ui-icon name="warning"/>{{error()}}</div>}
-    <div class="form-actions"><button type="submit" class="button primary" [disabled]="busy() || previewBusy() || !!p.active() || !p.online() || !p.engine() || (sampling === 'selected' && !selectedRows().length)"><ui-icon name="play"/>{{actionLabel()}}</button></div></form>
+    <div class="form-actions"><button type="submit" class="button primary" [disabled]="busy() || previewBusy() || !!p.active() || !p.online() || !p.engine() || (mode !== 'input' && sampling === 'selected' && !selectedRows().length)"><ui-icon name="play"/>{{actionLabel()}}</button></div></form>
   </section>
-  <aside class="pipeline-summary" aria-label="Execution plan"><div class="summary-heading"><span class="summary-icon"><ui-icon name="layers"/></span><div><h2>Execution plan</h2></div></div><dl class="execution-plan-values"><div><dt>Workflow</dt><dd>{{workflowTitle()}}</dd></div><div><dt>Asset class</dt><dd>{{p.asset(asset)}}</dd></div><div class="summary-source"><dt>Source</dt><dd [title]="summarySource()">{{summarySource()}}</dd></div><div><dt>Listing scope</dt><dd>{{selectionLabel()}}</dd></div><div><dt>Database access</dt><dd>{{mode === 'input' ? 'Local checks only' : writesDatabase() ? 'Read & write' : 'Read only'}}</dd></div>@if (usesDatabase()) {<div><dt>Database</dt><dd>{{databaseLabel()}}</dd></div>}</dl><div class="summary-stages"><h3>Workflow stages</h3><ol>@for (step of workflowSteps(); track $index) {<li><span>{{$index + 1}}</span><div>{{step}}</div></li>}</ol></div></aside>
+  <aside class="pipeline-summary" aria-label="Execution plan"><div class="summary-heading"><span class="summary-icon"><ui-icon name="layers"/></span><div><h2>Execution plan</h2></div></div><dl class="execution-plan-values"><div><dt>Workflow</dt><dd>{{workflowTitle()}}</dd></div><div><dt>Asset class</dt><dd>{{p.asset(mode === 'input' ? 'all' : asset)}}</dd></div><div class="summary-source"><dt>Source</dt><dd [title]="summarySource()">{{summarySource()}}</dd></div><div><dt>Listing scope</dt><dd>{{selectionLabel()}}</dd></div><div><dt>Database access</dt><dd>{{mode === 'input' ? 'No database access' : writesDatabase() ? 'Read & write' : 'Read only'}}</dd></div>@if (usesDatabase()) {<div><dt>Database</dt><dd>{{databaseLabel()}}</dd></div>}</dl><div class="summary-stages"><h3>Workflow stages</h3><ol>@for (step of workflowSteps(); track $index) {<li><span>{{$index + 1}}</span><div>{{step}}</div></li>}</ol></div></aside>
   </div>
 `})
 class RunPage {
@@ -940,13 +943,13 @@ class RunPage {
   private previewRequest = 0;
   private allModes = [
     {id: 'check', icon: 'shield', title: 'Full pipeline', text: 'Validate SOT, load selected listings, and run database QA.'},
-    {id: 'input', icon: 'file', title: 'SOT & JSON QA', text: 'Validate SOT and run local JSON checks without loading.'},
+    {id: 'input', icon: 'file', title: 'SOT only', text: 'Validate the complete JSON file against SOT rules without database access.'},
     {id: 'database', icon: 'database', title: 'Database QA', text: 'Run read-only checks on existing database listings.'},
     {id: 'load', icon: 'upload', title: 'Load only', text: 'Load selected listings directly, skipping SOT and database QA.'}
   ];
   get modes() { return this.allModes.filter(option => this.p.canRun(option.id)); }
   writesDatabase() { return this.mode === 'check' || this.mode === 'load'; }
-  /** Full pipeline, Database QA and Load only use the database; SOT & JSON QA never connects. */
+  /** Full pipeline, Database QA and Load only use the database; SOT only never connects. */
   usesDatabase() { return this.mode !== 'input'; }
   databaseLabel() {
     const status = this.p.databaseStatus();
@@ -967,10 +970,10 @@ class RunPage {
   }
   /** The top bar shows the database pill only while a database mode is selected here. */
   private showDatabaseStatus() { this.p.databaseInUse.set(this.usesDatabase()); if (!this.usesDatabase()) this.p.databasePanelOpen.set(false); }
-  workflowSteps() { return this.mode === 'check' ? ['Read JSON', 'SOT validation', 'Load to DB', 'Database QA', 'Reports'] : this.mode === 'input' ? ['Read JSON', 'SOT validation', 'JSON QA', 'Reports'] : this.mode === 'database' ? ['Connect', 'Discover listings', 'Database QA', 'Reports'] : ['Read JSON', 'Load to DB', 'Reports']; }
+  workflowSteps() { return this.mode === 'check' ? ['Read JSON', 'SOT validation', 'Load to DB', 'Database QA', 'Reports'] : this.mode === 'input' ? ['Read JSON', 'SOT validation', 'Reports'] : this.mode === 'database' ? ['Connect', 'Discover listings', 'Database QA', 'Reports'] : ['Read JSON', 'Load to DB', 'Reports']; }
   workflowTitle() { return this.modes.find(option => option.id === this.mode)?.title || 'Full pipeline'; }
   summarySource() { return this.mode === 'database' ? 'Configured database' : this.sourceMode === 'upload' ? this.file()?.name || 'Choose a JSON file' : (this.selectedSource() ? this.sourceName(this.selectedSource()!) : 'Choose an existing file'); }
-  selectionLabel() { return this.sampling === 'selected' ? this.selectedRows().length + ' selected listings' : this.sampling === 'limit' ? 'Up to ' + this.limit + ' listings' : this.sampling === 'balanced' ? '50 per asset' : 'All matching listings'; }
+  selectionLabel() { if (this.mode === 'input') return 'Entire file'; return this.sampling === 'selected' ? this.selectedRows().length + ' selected listings' : this.sampling === 'limit' ? 'Up to ' + this.limit + ' listings' : this.sampling === 'balanced' ? '50 per asset' : 'All matching listings'; }
   actionLabel() {
     if (this.busy()) {
       const progress = this.uploadProgress();
@@ -979,8 +982,8 @@ class RunPage {
       return progress ? 'Uploading' + (percent ? ' ' + percent.value + '%' : '…') : 'Starting…';
     }
     if (this.p.active()) return 'Pipeline in progress';
-    const action = this.mode === 'check' ? 'Run full pipeline' : this.mode === 'input' ? 'Run SOT & JSON QA' : this.mode === 'database' ? 'Run database QA' : 'Load listings';
-    return action + (this.sampling === 'selected' ? ' · ' + this.selectedRows().length + ' selected' : this.sampling === 'limit' ? ' · up to ' + this.limit : '');
+    const action = this.mode === 'check' ? 'Run full pipeline' : this.mode === 'input' ? 'Run SOT only' : this.mode === 'database' ? 'Run database QA' : 'Load listings';
+    return action + (this.mode === 'input' ? '' : this.sampling === 'selected' ? ' · ' + this.selectedRows().length + ' selected' : this.sampling === 'limit' ? ' · up to ' + this.limit : '');
   }
   private sourceIds: Record<string, string> = {};
   chooseMode(mode: string) {
@@ -1068,16 +1071,16 @@ class RunPage {
     if (this.busy() || this.previewBusy() || this.p.active()) return;
     if (!this.p.canRun(this.mode)) { this.error.set('Administrator access is required to push data to the database.'); return; }
     if (this.mode !== 'database' && !(this.sourceMode === 'upload' ? this.file() : this.sourceId)) { this.error.set('Select or upload a JSON file before starting.'); return; }
-    if (this.sampling === 'limit' && (!Number.isInteger(this.limit) || this.limit < 1 || this.limit > 1000000)) { this.error.set('Enter a whole listing count between 1 and 1,000,000.'); return; }
-    if (this.sampling === 'selected' && (!this.listingPage() || !this.selectedRows().length)) { this.error.set('Select at least one listing before loading.'); return; }
-    const body = new FormData(); body.append('mode', this.mode); body.append('asset', this.asset);
+    if (this.mode !== 'input' && this.sampling === 'limit' && (!Number.isInteger(this.limit) || this.limit < 1 || this.limit > 1000000)) { this.error.set('Enter a whole listing count between 1 and 1,000,000.'); return; }
+    if (this.mode !== 'input' && this.sampling === 'selected' && (!this.listingPage() || !this.selectedRows().length)) { this.error.set('Select at least one listing before loading.'); return; }
+    const body = new FormData(); body.append('mode', this.mode); body.append('asset', this.mode === 'input' ? 'all' : this.asset);
     if (this.mode !== 'database') {
       if (this.listingPage()) body.append('previewId', this.listingPage()!.previewId);
       else if (this.sourceMode === 'upload') body.append('file', this.file()!); else body.append('sourceId', this.sourceId);
     }
-    if (this.sampling === 'selected') body.append('selectedRows', JSON.stringify(this.selectedRows()));
-    if (this.sampling === 'limit') body.append('limit', String(this.limit));
-    if (this.sampling === 'balanced') body.append('balanced', 'true');
+    if (this.mode !== 'input' && this.sampling === 'selected') body.append('selectedRows', JSON.stringify(this.selectedRows()));
+    if (this.mode !== 'input' && this.sampling === 'limit') body.append('limit', String(this.limit));
+    if (this.mode !== 'input' && this.sampling === 'balanced') body.append('balanced', 'true');
     this.busy.set(true);
     try {
       // A database mode learns that the database is down before anything is uploaded.

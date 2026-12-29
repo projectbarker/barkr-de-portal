@@ -18,6 +18,16 @@ import static org.junit.jupiter.api.Assertions.*;
 class QaServiceTest {
     @TempDir Path temporary;
 
+    @Test void sotOnlyRunsHaveNoLoadingConnectionOrQaStage() throws Exception {
+        try (var close = new ServiceCloser(service())) {
+            var upload = new MockMultipartFile("file", "sot.json", "application/json", "[]".getBytes());
+            var run = close.value.create("input", "all", null, upload, null, false);
+            assertEquals(List.of("validation", "sot", "reports"), run.path("stages").findValuesAsText("id"));
+            awaitIdle(close.value);
+            assertFalse(close.value.runDetails(run.path("id").asText()).path("resume").path("available").asBoolean());
+        }
+    }
+
     private QaService service() throws Exception { return service("# test bridge"); }
 
     private QaService service(String bridge) throws Exception {
@@ -634,7 +644,8 @@ class QaServiceTest {
             QaService qa = close.value;
             assertEquals("qa", qa.runDetails("RUN-LOADED").path("resume").path("stage").asText(), "loading finished, so it is not repeated");
             assertEquals("push", qa.runDetails("RUN-CANCEL").path("resume").path("stage").asText());
-            assertEquals("qa", qa.runDetails("RUN-LOCAL").path("resume").path("stage").asText());
+            assertFalse(qa.runDetails("RUN-LOCAL").path("resume").path("available").asBoolean());
+            assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class, () -> qa.resume("RUN-LOCAL")).getStatusCode());
             assertEquals("qa", qa.runDetails("RUN-FINDINGS").path("resume").path("stage").asText(), "failed checks can be retried without repeating loading");
             for (var expected : java.util.Map.of("RUN-OLD", "no reusable SOT result", "RUN-DIRECT", "Direct loading", "RUN-EDITED", "saved corrections").entrySet()) {
                 var resume = qa.runDetails(expected.getKey()).path("resume");

@@ -117,6 +117,12 @@ def describe_finding(field, native_key, original_message, record, guide=None, sc
             problem = "Strict float rule rejects an integer"
             why += " The current verifier strictly distinguishes integers from floats."
             action = f"Serialize this numeric value with a decimal point (for example {value}.0), or review the SOT if integer JSON numbers should also be accepted."
+    elif original_message.startswith("Review required:"):
+        problem = "Missing value needs QA review"
+        expected = f"A verified {field}, or QA's decision (Ignore) to load the record without it"
+        why = original_message.removeprefix("Review required: ")
+        action = (f"Enter the verified {field} in QA Review if the source has it, or Ignore this finding to accept "
+                  f"the missing value; the record then loads with {field} empty (the database column must allow NULL).")
     elif "valid calendar date" in lower:
         problem = "Invalid date"
         expected = "A real calendar date in YYYY-MM-DD format"

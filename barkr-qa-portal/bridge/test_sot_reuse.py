@@ -57,7 +57,7 @@ def test_matching_complete_pass_or_failure_reuses_byte_identical_evidence(tmp_pa
     assert json.loads((target / "sot_reuse.json").read_text())["validated_run_id"] == first.run_id
     if failed:
         assert original is False and bridge.events[-1]["status"] == "FAILED"
-        assert any(event.get("name") == "qa" and event["status"] == "SKIPPED" for event in bridge.events)
+        assert not any(event.get("name") in {"qa", "push", "connection"} for event in bridge.events)
         assert file_hash(output / "evidence.json") == file_hash(target / "evidence.json")
         import csv
         with (target / "run_summary.csv").open(encoding="utf-8-sig", newline="") as handle:

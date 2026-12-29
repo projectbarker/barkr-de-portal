@@ -1,9 +1,61 @@
-param([switch]$SkipBuild)
+param([switch]$SkipBuild, [switch]$Restart)
 $ErrorActionPreference = 'Stop'
 $workspace = $PSScriptRoot
 $portal = Join-Path $workspace 'barkr-qa-portal'
 $frontend = Join-Path $portal 'frontend'
 $backend = Join-Path $portal 'backend'
+$jar = Join-Path $backend 'target\qa-portal-1.0.0.jar'
+$launchRoot = Join-Path $workspace '.cache\portal-launch'
+$portalPort = if ($env:PORT) { [int]$env:PORT } elseif ($env:PORTAL_PORT) { [int]$env:PORTAL_PORT } else { 8080 }
+$portalUrl = 'http://127.0.0.1:' + $portalPort
+
+function Assert-PortalRestart {
+    param($ProcessInfo, $Health, [string]$ExpectedJar, [string]$LaunchRoot)
+    if ($ProcessInfo.Name -ne 'java.exe') { throw 'This port belongs to another application; it was not stopped.' }
+    $match = [regex]::Match($ProcessInfo.CommandLine, '(?i)-jar\s+(?:"([^"]+)"|(\S+))')
+    if (-not $match.Success) { throw 'This Java process is not the portal launcher; it was not stopped.' }
+    $actualJar = [IO.Path]::GetFullPath($match.Groups[1].Value + $match.Groups[2].Value)
+    $copyRoot = [IO.Path]::GetFullPath($LaunchRoot).TrimEnd('\') + '\'
+    if (-not $actualJar.Equals([IO.Path]::GetFullPath($ExpectedJar), [StringComparison]::OrdinalIgnoreCase) -and
+        -not $actualJar.StartsWith($copyRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'This port belongs to another workspace; it was not stopped.'
+    }
+    if ($null -eq $Health -or $null -eq $Health.runActive) { throw 'Cannot confirm the portal is idle; it was not stopped.' }
+    if ($Health.runActive) { throw 'A pipeline is active. Let it finish before using -Restart.' }
+}
+
+function New-PortalRuntimeJar {
+    param([string]$SourceJar, [string]$LaunchRoot)
+    $directory = Join-Path $LaunchRoot ([guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    $copy = Join-Path $directory 'qa-portal.jar'
+    Copy-Item -LiteralPath $SourceJar -Destination $copy
+    return $copy
+}
+
+# Detect a second launch before npm/Maven can try to replace a running JAR.
+# The ordinary "already running" path needs no process-inspection privileges.
+$portOpen = $false
+$portProbe = New-Object Net.Sockets.TcpClient
+try { $portProbe.Connect('127.0.0.1', $portalPort); $portOpen = $true }
+catch [Net.Sockets.SocketException] { }
+finally { $portProbe.Dispose() }
+if ($portOpen) {
+    if (-not $Restart) {
+        Write-Host ('The portal is already running at ' + $portalUrl) -ForegroundColor Yellow
+        Write-Host 'Use .\Start-Portal.ps1 -Restart to rebuild and restart it after the active pipeline finishes.'
+        return
+    }
+    $listeners = @(Get-NetTCPConnection -LocalPort $portalPort -State Listen -ErrorAction Stop |
+        Select-Object -ExpandProperty OwningProcess -Unique)
+    if ($listeners.Count -ne 1) { throw 'The port has multiple owners; no process was stopped.' }
+    $runningPortal = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $listeners[0])
+    try { $health = Invoke-RestMethod -Uri ($portalUrl + '/api/health') -TimeoutSec 5 }
+    catch { throw 'Cannot confirm the running portal is idle. Stop it in its terminal before restarting.' }
+    Assert-PortalRestart -ProcessInfo $runningPortal -Health $health -ExpectedJar $jar -LaunchRoot $launchRoot
+    Stop-Process -Id $runningPortal.ProcessId -ErrorAction Stop
+    Wait-Process -Id $runningPortal.ProcessId -ErrorAction SilentlyContinue
+}
 
 # Java and all Python stages share the workspace-root .env. Never print its values.
 $sharedEnvironment = Join-Path $workspace '.env'
@@ -73,8 +125,9 @@ if (-not $SkipBuild) {
         if ($LASTEXITCODE -ne 0) { throw 'Spring Boot build or tests failed.' }
     } finally { Pop-Location }
 }
-$jar = Join-Path $backend 'target\qa-portal-1.0.0.jar'
 if (-not (Test-Path -LiteralPath $jar)) { throw 'The application has not been built. Run .\Start-Portal.ps1 without -SkipBuild.' }
-Write-Host 'Barkr QA Portal: http://127.0.0.1:8080' -ForegroundColor Yellow
+$runtimeJar = New-PortalRuntimeJar -SourceJar $jar -LaunchRoot $launchRoot
+Write-Host ('Barkr QA Portal: ' + $portalUrl) -ForegroundColor Yellow
 Write-Host 'Keep this terminal open. Press Ctrl+C to stop the portal.'
-& $java -jar $jar --debug=false
+# Run a private copy so Maven can rebuild target/ while this portal is running.
+& $java -jar $runtimeJar --debug=false

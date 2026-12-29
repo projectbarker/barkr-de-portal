@@ -1,7 +1,7 @@
 # SOT Feature Rules Reference
 
 Source folder: `config/sot_feature_rules`
-Source workbooks: `Artwork.xlsx`, `Watch.xlsx`, `Jewelry.xlsx`, `card.xlsx`, `jet.xlsx`, `Memorabilia.xlsx`
+Source workbooks: `Artwork.xlsx`, `Watch.xlsx`, `Jewelry (1).xlsx`, `DM-QA SOT Features of All Assets  - Card.csv`, `jet.xlsx`, `DM-QA SOT Features of All Assets  - Memorabilia.csv`
 
 This document summarizes the feature-level QA rules generated from the SOT workbook.
 
@@ -142,58 +142,56 @@ Feature count: 80
 
 ## Card
 
-Feature count: 48
+Feature count: 46
 
 | Feature | Data Type | Definition | Sample | Rules | Severity |
 |---|---|---|---|---|---|
-| `id` | string | A generated unique identifier for each lot item. | 0f29d414-8f83-47c6-9be7-a6f666fa8a21 | required_key, required_value, source_fidelity, uuid, unique, string, trimmed, no_placeholder | ERROR |
-| `asset_type` | string | The class of asset where the item belongs | Artwork | required_key, required_value, source_fidelity, string, trimmed, no_placeholder, allowed_values, asset_type_match | ERROR |
-| `auction_house` | string | The auction house or marketplace where item was sold | Bonhams | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `sale_id` | string | The ID that identifies the sale | NY080325 | required_key, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `sale_date` | string (YYYY-MM-DD) | The date when the auction or sale concluded | 2023-08-03T00:00:00 | required_key, required_value, source_fidelity, string, trimmed, no_placeholder, date_yyyy_mm_dd | ERROR |
-| `location` | string | The city (country if city not available) where the asset was sold | New York | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `auction_title` | string | The title of the auction sale | Painteger or nullings, furniture and varia | source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `auction_url` | string | The link or URL to the main auction sale | https://www.bonhams.com/auction/31934/lot/35/qi-baishi-1864-1957-peony/ | required_key, required_value, source_fidelity, string, trimmed, no_placeholder, url | ERROR |
-| `lot_number` | string | The lot number, e.g., 'Lot 20', 'Lot 57A'. | Lot 57A | source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `currency` | string | The three-letter currency code of the currency used, e.g., USD, GBP, EUR. | USD | required_key, required_value, source_fidelity, string, trimmed, no_placeholder, currency_code | ERROR |
-| `ah_low_estimate` | float or null | The low estimate of the lot. Exclude the currency. | 6000.0 | source_fidelity, numeric, float, non_negative, no_currency_symbol | ERROR |
-| `ah_high_estimate` | float or null | The high estimate of the lot. Exclude the currency. | 12000.0 | source_fidelity, numeric, float, non_negative, no_currency_symbol | ERROR |
-| `ah_bp_price` | float or null | The final price at which the lot was sold. Exclude the currency. | 10000.0 | source_fidelity, numeric, float, non_negative, no_currency_symbol | ERROR |
-| `ah_price` | float or null | The original hammer price as transformed from the scraped sale price using the Hammer Price Transform. | 6500.50 | source_fidelity, numeric, float, non_negative | ERROR |
-| `ah_low_estimate_usd` | float or null | The scraped low estimate converted to USD using the Currency Conversion function. | 6000.0 | source_fidelity, numeric, float, non_negative | ERROR |
-| `ah_high_estimate_usd` | float or null | The scraped  high estimate converted to USD using the Currency Conversion function. | 12000.0 | source_fidelity, numeric, float, non_negative | ERROR |
-| `ah_bp_price_usd` | float or null | The scraped  sale price converted to USD using the Currency Conversion function. | 10000.0 | source_fidelity, numeric, float, non_negative | ERROR |
-| `ah_price_usd` | float or null | The original hammer price converted to USD using the Currency Conversion function. | 6500.50 | source_fidelity, numeric, float, non_negative | ERROR |
-| `player` | string or list of strings | The athlete(s) featured on the card. May include multiple players in dual or team cards. | Michael Jordan | required_key, required_value, source_fidelity, string, trimmed, no_placeholder, string_or_string_list | ERROR |
-| `team` | string or list of strings | The professional team(s) the player(s) represented when the card was issued. | Chicago Bulls | required_key, required_value, source_fidelity, string, trimmed, no_placeholder, string_or_string_list | ERROR |
-| `sport` | string | The sport featured on the card (e.g., Basketball, Baseball, Football). | Basketball | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `league` | string | The professional sports league (e.g., NBA, MLB, NFL) the player(s) participated in. | NBA | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `event` | string | Any notable event referenced by the card (e.g., Super Bowl). | NBA Finals 1998 | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `card_name` | string | The specific name/title of the card, often describing its content or theme. | 1998 Finals MVP | source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `series` | string | The card product line or collection it belongs to, usually released annually (e.g., Topps Chrome, Panini Prizm). | Topps Chrome | source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `year_of_issuance` | integer or null | The year the card was officially released by the manufacturer. | 1998 | source_fidelity, numeric, integer, realistic_year | ERROR |
-| `card_number` | string | The number assigned to the card within its set, typically found on the back. | 45 | source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `manufacturer` | string | The company that produced the card (e.g., Topps, Panini, Upper Deck). | Upper Deck | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `manufacture_country` | string | The country where the card was manufactured (e.g., USA, Germany). | USA | required_key, required_value, source_fidelity, string, trimmed, no_placeholder, non_negative | ERROR |
-| `rookie_card` | bool | A player's first officially licensed card; often highly valued. | true | required_key, required_value, source_fidelity, boolean | ERROR |
-| `autograph` | bool | Indicates whether the card has a signature by the player, either on-card or via sticker. | true | required_key, required_value, source_fidelity, boolean | ERROR |
-| `autograph_grade` | string | The condition or quality of the signature as graded by an authority (e.g., PSA/DNA, Beckett). | PSA/DNA 10 | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `autograph_type` | string | Whether the autograph was pack-pulled (from manufacturer) or after-market (signed later by the player). | pack-pulled | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `grading_company` | string | The third-party organization (e.g., PSA, BGS, SGC) that evaluated the card's condition. | PSA | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `certification_number` | string | A unique identifier assigned to a card by a grading or authentication company to verify the card's authenticity | PSA 12345678 | source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `grading_score` | integer or float or null | A numerical score (1–10) representing the card's condition (e.g., PSA 10 = Gem Minteger or null). | 10 | required_key, source_fidelity, numeric, integer, float, numeric_range | ERROR |
-| `grading_description` | string | The descriptive condition grade equivalent to the numerical score (e.g., 'Gem Minteger or null', 'Near Minteger or null', 'Excellent', 'Very Good', 'Good', 'Fair', 'Poor'). | Gem Minteger or null | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `game_memorabilia` | bool | Whether the card includes a physical piece of game-used material (e.g., jersey, bat). | true | required_key, required_value, source_fidelity, boolean | ERROR |
-| `serial_number` | string | Indicates a limited printeger or null run (e.g., 1/25 means it's card #1 out of 25 printeger or nulled). | 1/25 | source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `insert` | bool | A variation or special version of the base card with unique designs or materials. | false | required_key, required_value, source_fidelity, boolean | ERROR |
-| `short_print` | bool | A card produced in significantly lower quantities than others in the same set. | true | required_key, required_value, source_fidelity, boolean | ERROR |
-| `hall_of_famer` | bool | Indicates if the player is inducted integer or nullo a Hall of Fame or is a stringong candidate. | true | required_key, required_value, source_fidelity, boolean | ERROR |
-| `cert_of_authenticity` | bool | A statement (usually on the back) certifying the authenticity of the autograph or memorabilia. | true | required_key, required_value, source_fidelity, boolean | ERROR |
-| `condition_note` | string | Subjective commentary or grading notes on the card's appearance or rarity. | Minor corner wear | source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `special_note` | string | Additional notable attributes such as historical significance, unique design, or market appeal. | Limited edition holographic | source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `description_block` | string | The complete lot details or lot description as shown on the page. | Full description of the lot | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `image_url` | string | The URL or link to the image of the lot with the highest definition or largest size. | https://example.com | required_key, required_value, source_fidelity, string, trimmed, no_placeholder, url | ERROR |
-| `lot_url` | string | The URL of the lot. | https://example.com | required_key, required_value, source_fidelity, string, trimmed, no_placeholder, url | ERROR |
+| `id` | string | A generated unique identifier for each lot item. | 0f29d414-8f83-47c6-9be7-a6f666fa8a21 | source_fidelity, required, uuid, unique, trimmed, no_placeholder | ERROR |
+| `asset_type` | string (options) | The class of asset where the item belongs | Card | source_fidelity, trimmed, no_placeholder | ERROR |
+| `source_name` | string (options) | The name of the auction house or marketplace where item was sold | Phillips | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `data_source` | string (options) | The classification of domain source where data originated | auction | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `sale_id` | string | The ID that identifies the sale | NY080325 | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `sale_date` | string (YYYY-MM-DD) | The date when the auction or sale concluded | 2023-08-03 | source_fidelity, trimmed, no_placeholder, date_yyyy_mm_dd | ERROR |
+| `location` | string | The city (country if city not available) where the asset was sold | New York | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `sale_title` | string | The title of the sale event | Pokemon Card Collection | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `sale_url` | string | The link or URL to the main sale or auction event | https://example.com | source_fidelity, trimmed, no_placeholder, url, missing text: null or N/A | ERROR |
+| `asset_number` | string | The lot number, e.g., 'Lot 20', 'Lot 57A'. | Lot 57A | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `asset_price` | list of dictionaries | The main key that contains all price metadata keys (pricing_type, currency, effective_date, amount, amount_usd) |  | source_fidelity, non_negative |  |
+| `asset_price_pricing_type` | string | Classification of the price value based on its market or transaction context. | low_estimate | source_fidelity, trimmed, no_placeholder, non_negative, missing text: null or N/A | ERROR |
+| `asset_price_currency` | string | The three-letter currency code of the currency used, e.g., USD, GBP, EUR. | USD | source_fidelity, trimmed, no_placeholder, currency_code, non_negative, missing text: null or N/A | ERROR |
+| `asset_price_effective_date` | string (YYYY-MM-DD) | The associated date for the asset price in YYYY-MM-DD format. | 2026-12-25 | source_fidelity, trimmed, no_placeholder, date_yyyy_mm_dd, non_negative | ERROR |
+| `asset_price_amount` | float | The price amount expressed in the original specified currency. | 50000.0 | source_fidelity, numeric, float, non_negative | ERROR |
+| `asset_price_amount_usd` | float | The price amount converted to U.S. dollars (USD). | 50000.1 | source_fidelity, numeric, float, non_negative | ERROR |
+| `description_block` | string | The complete lot details or lot description as shown on the page. | Full description of the lot | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `image_url` | string | The URL or link to the image of the lot with the highest definition or largest size. | https://example.com | source_fidelity, trimmed, no_placeholder, url, missing text: null or N/A | ERROR |
+| `asset_url` | string | The URL of the lot. | https://example.com | source_fidelity, trimmed, no_placeholder, url, missing text: null or N/A | ERROR |
+| `player` | string or list of strings | The athlete(s) featured on the card. May include multiple players in dual or team cards. | Michael Jordan | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `team` | string or list of strings | The professional team(s) the player(s) represented when the card was issued. | Chicago Bulls | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `sport` | string | The sport featured on the card (e.g., Basketball, Baseball, Football). | Basketball | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `league` | string | The professional sports league (e.g., NBA, MLB, NFL) the player(s) participated in. | NBA | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `event` | string | Any notable event referenced by the card (e.g., Super Bowl). | NBA Finals 1998 | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `card_name` | string | The specific name/title of the card, often describing its content or theme. | 1998 Finals MVP | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `series` | string | The card product line or collection it belongs to, usually released annually (e.g., Topps Chrome, Panini Prizm). | Topps Chrome | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `year_of_issuance` | integer or null | The year the card was officially released by the manufacturer. | 1998 | source_fidelity, numeric, integer | ERROR |
+| `card_number` | string | The number assigned to the card within its set, typically found on the back. | 45 | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `manufacturer` | string | The company that produced the card (e.g., Topps, Panini, Upper Deck). | Upper Deck | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `manufacture_country` | string | The country where the card was manufactured (e.g., USA, Germany). | USA | source_fidelity, trimmed, no_placeholder, non_negative, missing text: null or N/A | ERROR |
+| `rookie_card` | bool | A player's first officially licensed card; often highly valued. | true | source_fidelity, boolean | ERROR |
+| `autograph` | bool | Indicates whether the card has a signature by the player, either on-card or via sticker. | true | source_fidelity, boolean | ERROR |
+| `autograph_grade` | string | The condition or quality of the signature as graded by an authority (e.g., PSA/DNA, Beckett). | PSA/DNA 10 | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `autograph_type` | string | Whether the autograph was pack-pulled (from manufacturer) or after-market (signed later by the player). | pack-pulled | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `grading_company` | string | The third-party organization (e.g., PSA, BGS, SGC) that evaluated the card's condition. | PSA | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `certification_number` | string | A unique identifier assigned to a card by a grading or authentication company to verify the card’s authenticity | PSA 12345678 | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `grading_score` | integer or float or null | A numerical score (1–10) representing the card's condition (e.g., PSA 10 = Gem Minteger or null). | 10 | source_fidelity, numeric, integer, float | ERROR |
+| `grading_description` | string | The descriptive condition grade equivalent to the numerical score (e.g., 'Gem Minteger or null', 'Near Minteger or null', 'Excellent', 'Very Good', 'Good', 'Fair', 'Poor'). | Gem Minteger or null | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `game_memorabilia` | bool | Whether the card includes a physical piece of game-used material (e.g., jersey, bat). | true | source_fidelity, boolean | ERROR |
+| `serial_number` | string | Indicates a limited printeger or null run (e.g., 1/25 means it's card #1 out of 25 printeger or nulled). | 1/25 | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `insert` | bool | A variation or special version of the base card with unique designs or materials. | false | source_fidelity, boolean | ERROR |
+| `short_print` | bool | A card produced in significantly lower quantities than others in the same set. | true | source_fidelity, boolean | ERROR |
+| `hall_of_famer` | bool | Indicates if the player is inducted integer or nullo a Hall of Fame or is a stringong candidate. | true | source_fidelity, boolean | ERROR |
+| `cert_of_authenticity` | bool | A statement (usually on the back) certifying the authenticity of the autograph or memorabilia. | true | source_fidelity, boolean | ERROR |
+| `condition_note` | string | Subjective commentary or grading notes on the card's appearance or rarity. | Minor corner wear | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `special_note` | string | Additional notable attributes such as historical significance, unique design, or market appeal. | Limited edition holographic | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
 
 ## GPU
 
@@ -415,70 +413,68 @@ Feature count: 78
 
 ## Memorabilia
 
-Feature count: 60
+Feature count: 58
 
 | Feature | Data Type | Definition | Sample | Rules | Severity |
 |---|---|---|---|---|---|
-| `title` | string | The main title or name of the item as displayed on the listing. | Charlie Watts Signed Photograph | source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `memorabilia_type` | string | Identifies the type of memorabilia (Sports, Automotive, Pop Culture) | Pop Culture | required_key, required_value, source_fidelity, string, trimmed, no_placeholder, allowed_values | ERROR |
-| `personality` | string | Person linked to the item (athlete, driver, actor, creator, celebrity). | Charlie Watts | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `autographed` | boolean | Boolean (true/false): whether the item has an autograph. | true | required_key, required_value, source_fidelity, boolean | ERROR |
-| `signed_by` | string | Name(s) of the person(s) who signed the item. | Charlie Watts | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `authentication` | string | Name of the authentication or grading company (e.g., PSA, JSA, Beckett). | PSA/DNA | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `certification_number` | string | A unique identifier assigned to a memorabilia by a grading or authentication company to verify the memorabilia's authenticity | PSA 12345678 | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `year_of_issuance` | integer | The year the item was created, issued, released, or manufactured. | 2013 | required_key, required_value, source_fidelity, numeric, integer, realistic_year | ERROR |
-| `condition` | string | The item's physical state or quality (e.g., mint, excellent, worn). | fine | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `dimensions` | string | Physical size of the item with unit (e.g., height × width × depth or diameter). | 10 x 8 | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `materials` | string | What the item is made of (e.g., fabric, paper, leather, metal). | fabric | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `limited_edition` | boolean | Boolean (true/false): whether the item is part of a limited edition. | false | required_key, required_value, source_fidelity, boolean | ERROR |
-| `edition_number` | string | Edition information, e.g., "23/100" if part of a numbered release. | 15/20 | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `provenance` | string | Item's history or ownership trail, if known. | From the personal collection of Jill Willis (former Executive Vice-president of Paisley Park) | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `manufacturer` | string | The company that made the item (e.g., Topps, Nike, Upper Deck). | MINI | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `sport` | string | If memorabilia type is sports, The sport associated with the item (e.g., Baseball, Basketball). Otherwise, 'N/A' | Basketball | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `league` | string | If memorabilia type is sports, The official league or federation involved (e.g., NBA, NFL, MLB). Otherwise, 'N/A' | NBA | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `team` | string | If memorabilia type is sports, Team name (e.g., Chicago Bulls, Ferrari F1 Team). Otherwise, 'N/A' | Chicago Bulls | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `player` | string | If memorabilia type is sports, Name of the athlete linked to the item. Otherwise, 'N/A' | LeBron James | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `jersey_number` | string | If memorabilia type is sports, The jersey number worn by the player, if applicable. Otherwise, 'N/A' | 23 | source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `game_used` | boolean | If memorabilia type is sports, Boolean (true/false): whether the item was used in an official game. Otherwise, 'N/A' | false | required_key, required_value, source_fidelity, boolean | ERROR |
-| `rookie_item` | boolean | If memorabilia type is sports, Boolean (true/false): whether the item is from the athlete's rookie year. Otherwise, 'N/A' | true | required_key, required_value, source_fidelity, boolean | ERROR |
-| `match_event` | string | If memorabilia type is sports, The specific game or event the item relates to (e.g., World Series 1996). Otherwise, 'N/A' | Ohio High School D-III Championship | source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `driver` | string | If memorabilia type is automotive, Name of the racing driver associated with the item. Otherwise, 'N/A' | Lewis Hamilton | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `series` | string | If memorabilia type is automotive, The racing series or competition (e.g., Formula 1, NASCAR). Otherwise, 'N/A' | Formula 1 | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `race_event` | string | If memorabilia type is automotive, Specific race or event (e.g., Monaco Grand Prix 2021). Otherwise, 'N/A' | Monaco Grand Prix 2021 | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `race_used` | boolean | If memorabilia type is automotive, Boolean: whether the item was used during a race. Otherwise, 'N/A' | true | required_key, required_value, source_fidelity, boolean | ERROR |
-| `vehicle_model` | string | If memorabilia type is automotive, The vehicle make/model related to the item (e.g., Porsche 917K). Otherwise, 'N/A' | Mercedes-AMG F1 W12 | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `auto_memorabilia_type` | string | If memorabilia type is automotive, Type of automobile memorabilia (e.g. Helmet, Glove) Otherwise, 'N/A' | Racing Helmet | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `sponsor_logos` | string | If memorabilia type is automotive, Logos or brands visible on the item, often from team sponsors. Otherwise, 'N/A' | Petronas, Monster Energy, Tommy Hilfiger | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `franchise` | string | If memorabilia type is pop culture, Entertainment or media franchise (e.g., Marvel, Harry Potter). Otherwise, 'N/A' | Star Wars | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `character` | string | If memorabilia type is pop culture, Character the item is based on or related to (e.g., Darth Vader). Otherwise, 'N/A' | Darth Vader | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `actor_or_creator` | string | If memorabilia type is pop culture, Person involved in the creation or portrayal (e.g., Stan Lee, Tom Holland). Otherwise, 'N/A' | James Earl Jones | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `media_type` | string | If memorabilia type is pop culture, Type of media the item is from (e.g., Movie, TV Show, Comic Book). Otherwise, 'N/A' | Movie | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `publisher_or_studio` | string | If memorabilia type is pop culture, The studio or publisher that released the media (e.g., DC Comics, Lucasfilm). Otherwise, 'N/A' | Lucasfilm | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `issue_number` | string | If memorabilia type is pop culture, For comics, the specific issue number (e.g., #1, #181). Otherwise, 'N/A' | #181 | source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `prop_used` | boolean | If memorabilia type is pop culture, Boolean (true/false): whether the item was a screen-used or production-used prop. Otherwise, 'N/A' | true | required_key, required_value, source_fidelity, boolean | ERROR |
-| `release_year` | integer | If memorabilia type is pop culture, Year the movie/show/comic was released. Otherwise, 'N/A' | 1977 | required_key, required_value, source_fidelity, numeric, integer, realistic_year | ERROR |
-| `genre` | string | If memorabilia type is pop culture, Genre of the item's media (e.g., sci-fi, horror, superhero). Otherwise, 'N/A' | Science Fiction | required_key, required_value, source_fidelity, string, trimmed, no_placeholder | ERROR |
-| `auction_house` | string | Trim; validate <=255; upsert/lookup. |  | required_key, required_value, source_fidelity, trimmed, no_placeholder | ERROR |
-| `location` | string | Trim; validate <=255; upsert/lookup. |  | required_key, required_value, source_fidelity, trimmed, no_placeholder | ERROR |
-| `currency` | string | Trim; uppercase canonical currency code; validate <=255; upsert/lookup. |  | required_key, required_value, source_fidelity, trimmed, no_placeholder, currency_code | ERROR |
-| `asset_type` | string | Trim; validate canonical value is 'Memorabilia'; validate <=255; upsert/lookup. |  | required_key, required_value, source_fidelity, trimmed, no_placeholder | ERROR |
-| `sale_id` | string | Cast to string; trim whitespace; preserve Unicode; validate length <=255; reject missing/null because DB column is NOT NULL. |  | required_key, required_value, source_fidelity, trimmed, no_placeholder, required | ERROR |
-| `sale_date` | string (YYYY-MM-DD) | Parse strict YYYY-MM-DD and load midnight timestamp without timezone; reject invalid dates. |  | required_key, required_value, source_fidelity, trimmed, no_placeholder, date_yyyy_mm_dd | ERROR |
-| `auction_title` | string | Cast to string; trim whitespace; preserve Unicode; validate length <=255; load SQL NULL if absent/null. |  | source_fidelity, trimmed, no_placeholder | ERROR |
-| `auction_url` | string | Cast to string; trim whitespace; preserve Unicode; load SQL NULL if absent/null. |  | source_fidelity, trimmed, no_placeholder, url | ERROR |
-| `lot_number` | string | Cast to string; trim whitespace; preserve Unicode; validate length <=255; load SQL NULL if absent/null. |  | source_fidelity, trimmed, no_placeholder | ERROR |
-| `ah_low_estimate` | float | Validate finite numeric; convert with Decimal for PostgreSQL NUMERIC; reject NaN/Infinity. |  | required_key, required_value, source_fidelity, numeric, float, non_negative | ERROR |
-| `ah_high_estimate` | float | Validate finite numeric; convert with Decimal for PostgreSQL NUMERIC; reject NaN/Infinity. |  | required_key, required_value, source_fidelity, numeric, float, non_negative | ERROR |
-| `ah_bp_price` | float | Validate finite numeric; convert with Decimal for PostgreSQL NUMERIC; reject NaN/Infinity. |  | required_key, required_value, source_fidelity, numeric, float, non_negative | ERROR |
-| `description_block` | string | Cast to string; trim whitespace; preserve Unicode; load SQL NULL if absent/null. |  | source_fidelity, trimmed, no_placeholder | WARNING |
-| `image_url` | string | Cast to string; trim whitespace; preserve Unicode; load SQL NULL if absent/null. |  | source_fidelity, trimmed, no_placeholder, url | ERROR |
-| `lot_url` | string | Cast to string; trim whitespace; preserve Unicode; load SQL NULL if absent/null. |  | source_fidelity, trimmed, no_placeholder, url | ERROR |
-| `id` | string (uuid) | Parse and validate UUID; bind as PostgreSQL UUID; reject malformed values. |  | required_key, required_value, source_fidelity, required, uuid, unique, trimmed, no_placeholder | CRITICAL |
-| `ah_low_estimate_usd` | float | Validate finite numeric; convert with Decimal for PostgreSQL NUMERIC; reject NaN/Infinity. |  | required_key, required_value, source_fidelity, numeric, float, non_negative | ERROR |
-| `ah_high_estimate_usd` | float | Validate finite numeric; convert with Decimal for PostgreSQL NUMERIC; reject NaN/Infinity. |  | required_key, required_value, source_fidelity, numeric, float, non_negative | ERROR |
-| `ah_bp_price_usd` | float | Validate finite numeric; convert with Decimal for PostgreSQL NUMERIC; reject NaN/Infinity. |  | required_key, required_value, source_fidelity, numeric, float, non_negative | ERROR |
-| `ah_price` | float | Validate finite numeric; convert with Decimal for PostgreSQL NUMERIC; reject NaN/Infinity. |  | required_key, required_value, source_fidelity, numeric, float, non_negative | ERROR |
-| `ah_price_usd` | float | Validate finite numeric; convert with Decimal for PostgreSQL NUMERIC; reject NaN/Infinity. |  | required_key, required_value, source_fidelity, numeric, float, non_negative | ERROR |
+| `id` | string | A generated unique identifier for each lot item. | 0f29d414-8f83-47c6-9be7-a6f666fa8a21 | source_fidelity, required, uuid, unique, trimmed, no_placeholder | ERROR |
+| `asset_type` | string (options) | The class of asset where the item belongs | Memorabilia | source_fidelity, trimmed, no_placeholder | ERROR |
+| `source_name` | string (options) | The name of the auction house or marketplace where item was sold | Bonhams | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `data_source` | string (options) | The classification of domain source where data originated | auction | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `sale_id` | string | The ID that identifies the sale | NY080325 | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `sale_date` | string (YYYY-MM-DD) | The date when the auction or sale concluded | 2023-08-03 | source_fidelity, trimmed, no_placeholder, date_yyyy_mm_dd | ERROR |
+| `location` | string | The city (country if city not available) where the asset was sold | New York | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `sale_title` | string | The title of the sale event |  | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `sale_url` | string | The link or URL to the main sale or auction event | https://example.com | source_fidelity, trimmed, no_placeholder, url, missing text: null or N/A | ERROR |
+| `asset_number` | string | The lot number, e.g., 'Lot 20', 'Lot 57A'. | Lot 57A | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `asset_price` | list of dictionaries | The main key that contains all price metadata keys (pricing_type, currency, effective_date, amount, amount_usd) |  | source_fidelity, non_negative |  |
+| `asset_price_pricing_type` | string | Classification of the price value based on its market or transaction context. | low_estimate | source_fidelity, trimmed, no_placeholder, non_negative, missing text: null or N/A | ERROR |
+| `asset_price_currency` | string | The three-letter currency code of the currency used, e.g., USD, GBP, EUR. | USD | source_fidelity, trimmed, no_placeholder, currency_code, non_negative, missing text: null or N/A | ERROR |
+| `asset_price_effective_date` | string (YYYY-MM-DD) | The associated date for the asset price in YYYY-MM-DD format. | 2026-12-25 | source_fidelity, trimmed, no_placeholder, date_yyyy_mm_dd, non_negative | ERROR |
+| `asset_price_amount` | float | The price amount expressed in the original specified currency. | 50000.0 | source_fidelity, numeric, float, non_negative | ERROR |
+| `asset_price_amount_usd` | float | The price amount converted to U.S. dollars (USD). | 50000.1 | source_fidelity, numeric, float, non_negative | ERROR |
+| `description_block` | string | The complete lot details or lot description as shown on the page. | Full description of the lot | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `image_url` | string | The URL or link to the image of the lot with the highest definition or largest size. | https://example.com | source_fidelity, trimmed, no_placeholder, url, missing text: null or N/A | ERROR |
+| `asset_url` | string | The URL of the lot. | https://example.com | source_fidelity, trimmed, no_placeholder, url, missing text: null or N/A | ERROR |
+| `title` | string | The main title or name of the item as displayed on the listing. | Charlie Watts Signed Photograph | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `memorabilia_type` | string | Identifies the type of memorabilia (Sports, Automotive, Pop Culture) | Pop Culture | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `personality` | string | Person linked to the item (athlete, driver, actor, creator, celebrity). | Charlie Watts | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `autographed` | boolean | Boolean (true/false): whether the item has an autograph. | true | source_fidelity, boolean | ERROR |
+| `signed_by` | string | Name(s) of the person(s) who signed the item. | Charlie Watts | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `authentication` | string | Name of the authentication or grading company (e.g., PSA, JSA, Beckett). | PSA/DNA | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `certification_number` | string | A unique identifier assigned to a memorabilia by a grading or authentication company to verify the memorabilia's authenticity | PSA 12345678 | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `year_of_issuance` | integer or null | The year the item was created, issued, released, or manufactured. | 2013 | source_fidelity, numeric, integer | ERROR |
+| `condition` | string | The item's physical state or quality (e.g., minteger or null, excellent, worn). | fine | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `dimensions` | string | Physical size of the item with unit (e.g., height × width × depth or diameter). | 10 x 8 | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `materials` | string | What the item is made of (e.g., fabric, paper, leather, metal). | fabric | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `limited_edition` | boolean | Boolean (true/false): whether the item is part of a limited edition. | false | source_fidelity, boolean | ERROR |
+| `edition_number` | string | Edition information, e.g., “23/100” if part of a numbered release. | 15/20 | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `provenance` | string | Item’s history or ownership trail, if known. | From the personal collection of Jill Willis (former Executive Vice-president of Paisley Park) | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `manufacturer` | string | The company that made the item (e.g., Topps, Nike, Upper Deck). | MINI | source_fidelity, trimmed, no_placeholder, missing text: null or N/A | ERROR |
+| `sport` | string | If memorabilia type is sports, The sport associated with the item (e.g., Baseball, Basketball). Otherwise, 'N/A' | Basketball | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `league` | string | If memorabilia type is sports, The official league or federation involved (e.g., NBA, NFL, MLB). Otherwise, 'N/A' | NBA | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `team` | string | If memorabilia type is sports, Team name (e.g., Chicago Bulls, Ferrari F1 Team). Otherwise, 'N/A' | Chicago Bulls | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `player` | string | If memorabilia type is sports, Name of the athlete linked to the item. Otherwise, 'N/A' | LeBron James | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `jersey_number` | string | If memorabilia type is sports, The jersey number worn by the player, if applicable. Otherwise, 'N/A' | 23 | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `game_used` | boolean | If memorabilia type is sports, Boolean (true/false): whether the item was used in an official game. Otherwise, 'N/A' | false | source_fidelity, boolean, conditional_na_allowed | ERROR |
+| `rookie_item` | boolean | If memorabilia type is sports, Boolean (true/false): whether the item is from the athlete’s rookie year. Otherwise, 'N/A' | true | source_fidelity, boolean, conditional_na_allowed | ERROR |
+| `match_event` | string | If memorabilia type is sports, The specific game or event the item relates to (e.g., World Series 1996). Otherwise, 'N/A' | Ohio High School D-III Championship | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `driver` | string | If memorabilia type is automotive, Name of the racing driver associated with the item. Otherwise, 'N/A' | Lewis Hamilton | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `series` | string | If memorabilia type is automotive, The racing series or competition (e.g., Formula 1, NASCAR). Otherwise, 'N/A' | Formula 1 | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `race_event` | string | If memorabilia type is automotive, Specific race or event (e.g., Monaco Grand Prix 2021). Otherwise, 'N/A' | Monaco Grand Prix 2021 | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `race_used` | boolean | If memorabilia type is automotive, Boolean: whether the item was used during a race. Otherwise, 'N/A' | true | source_fidelity, boolean, conditional_na_allowed | ERROR |
+| `vehicle_model` | string | If memorabilia type is automotive, The vehicle make/model related to the item (e.g., Porsche 917K). Otherwise, 'N/A' | Mercedes-AMG F1 W12 | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `auto_memorabilia_type` | string | If memorabilia type is automotive, Type of automobile memorabilia (e.g. Helmet, Glove) Otherwise, 'N/A' | Racing Helmet | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `sponsor_logos` | string | If memorabilia type is automotive, Logos or brands visible on the item, often from team sponsors. Otherwise, 'N/A' | Petronas, Monster Energy, Tommy Hilfiger | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `franchise` | string | If memorabilia type is pop culture, Entertainment or media franchise (e.g., Marvel, Harry Potter). Otherwise, 'N/A' | Star Wars | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `character` | string | If memorabilia type is pop culture, Character the item is based on or related to (e.g., Darth Vader). Otherwise, 'N/A' | Darth Vader | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `actor_or_creator` | string | If memorabilia type is pop culture, Person involved in the creation or portrayal (e.g., Stan Lee, Tom Holland). Otherwise, 'N/A' | James Earl Jones | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `media_type` | string | If memorabilia type is pop culture, Type of media the item is from (e.g., Movie, TV Show, Comic Book). Otherwise, 'N/A' | Movie | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `publisher_or_studio` | string | If memorabilia type is pop culture, The studio or publisher that released the media (e.g., DC Comics, Lucasfilm). Otherwise, 'N/A' | Lucasfilm | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `issue_number` | string | If memorabilia type is pop culture, For comics, the specific issue number (e.g., #1, #181). Otherwise, 'N/A' | #181 | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
+| `prop_used` | boolean | If memorabilia type is pop culture, Boolean (true/false): whether the item was a screen-used or production-used prop. Otherwise, 'N/A' | true | source_fidelity, boolean, conditional_na_allowed | ERROR |
+| `release_year` | integer or null | If memorabilia type is pop culture, Year the movie/show/comic was released. Otherwise, 'N/A' | 1977 | source_fidelity, numeric, integer, conditional_na_allowed | ERROR |
+| `genre` | string | If memorabilia type is pop culture, Genre of the item’s media (e.g., sci-fi, horror, superhero). Otherwise, 'N/A' | Science Fiction | source_fidelity, trimmed, no_placeholder, conditional_na_allowed, missing text: null or N/A | ERROR |
 
 ## Watch
 

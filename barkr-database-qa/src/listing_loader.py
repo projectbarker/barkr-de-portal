@@ -79,7 +79,8 @@ def _lookup(cur, table, pk, values, *, uuid_pk=False):
     return cur.fetchone()[0]
 
 
-def load_listing(cur, record, asset_type, existing, *, preserve_text=False):
+def load_listing(cur, record, asset_type, existing, *, preserve_text=False, legacy_price_pointer=True,
+                 processing_unique_key=True):
     def text(value, field, required=False):
         normalized = _text(value, field, required)
         return value if preserve_text and value is not None else normalized
@@ -101,19 +102,33 @@ def load_listing(cur, record, asset_type, existing, *, preserve_text=False):
         (sale_event_id, *sale_key, location_id, _date(record.get("sale_date"), "sale_date"),
          text(record.get("sale_title"), "sale_title"), text(record.get("sale_url"), "sale_url")))
     listing_id = existing[0] if existing else str(uuid.uuid4())
-    cur.execute('''INSERT INTO public."AssetListing"
-        (asset_listing_id, sale_event_id, asset_number, asset_price_id, description_block, image_url, asset_url)
-        VALUES (%s,%s,%s,NULL,%s,%s,%s)
+    price_column = ', asset_price_id' if legacy_price_pointer else ''
+    price_value = ',NULL' if legacy_price_pointer else ''
+    price_update = 'asset_price_id=NULL,' if legacy_price_pointer else ''
+    cur.execute(f'''INSERT INTO public."AssetListing"
+        (asset_listing_id, sale_event_id, asset_number{price_column}, description_block, image_url, asset_url)
+        VALUES (%s,%s,%s{price_value},%s,%s,%s)
         ON CONFLICT (asset_listing_id) DO UPDATE SET sale_event_id=EXCLUDED.sale_event_id,
-        asset_number=EXCLUDED.asset_number, asset_price_id=NULL, description_block=EXCLUDED.description_block,
+        asset_number=EXCLUDED.asset_number, {price_update} description_block=EXCLUDED.description_block,
         image_url=EXCLUDED.image_url, asset_url=EXCLUDED.asset_url''',
         (listing_id, sale_event_id, *(text(record.get(key), key) for key in ("asset_number", "description_block", "image_url", "asset_url"))))
     _prices(cur, listing_id, record.get("asset_price"))
     data_source_id = _lookup(cur, "DataSource", "data_source_id", {"data_source": text(record.get("data_source"), "data_source", True)})
-    cur.execute('''INSERT INTO public."AssetProcessing" (asset_listing_id, json_id, data_source_id, push_date)
-        VALUES (%s,%s,%s,%s) ON CONFLICT (json_id) DO UPDATE SET
-        asset_listing_id=EXCLUDED.asset_listing_id, data_source_id=EXCLUDED.data_source_id, push_date=EXCLUDED.push_date''',
-        (listing_id, json_id, data_source_id, datetime.now()))
+    if processing_unique_key:
+        cur.execute('''INSERT INTO public."AssetProcessing" (asset_listing_id, json_id, data_source_id, push_date)
+            VALUES (%s,%s,%s,%s) ON CONFLICT (json_id) DO UPDATE SET
+            asset_listing_id=EXCLUDED.asset_listing_id, data_source_id=EXCLUDED.data_source_id, push_date=EXCLUDED.push_date''',
+            (listing_id, json_id, data_source_id, datetime.now()))
+    elif existing:
+        # The supplied unified development schema has no UNIQUE(json_id).
+        # Its callers hold the same JSON-ID advisory lock as the portal loader,
+        # and _one rejects ambiguous existing IDs before any record is written.
+        cur.execute('''UPDATE public."AssetProcessing" SET asset_listing_id=%s,
+            data_source_id=%s, push_date=%s WHERE json_id=%s''',
+            (listing_id, data_source_id, datetime.now(), json_id))
+    else:
+        cur.execute('''INSERT INTO public."AssetProcessing" (asset_listing_id, json_id, data_source_id, push_date)
+            VALUES (%s,%s,%s,%s)''', (listing_id, json_id, data_source_id, datetime.now()))
 
     return listing_id
 

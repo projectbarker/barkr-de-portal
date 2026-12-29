@@ -17,6 +17,13 @@ cd frontend && npm ci && npm run build && cd ../backend && ./mvnw spring-boot:ru
 
 Open **http://127.0.0.1:8080**. Keep the terminal open; Ctrl+C stops the server. The script builds Angular, runs the backend tests, packages the frontend into Spring Boot, and serves both from one address. The initial build downloads dependencies. Later, ` .\Start-Portal.ps1 -SkipBuild` starts the existing build.
 
+If the portal is already running, the launcher reports its address and exits
+without starting another build or server. Use `.\Start-Portal.ps1 -Restart` to
+rebuild and restart this workspace's idle portal, or add `-SkipBuild` to reuse a
+successful build. Restart refuses an active pipeline or an unrelated process.
+Each launch runs a private JAR copy under `.cache/portal-launch/`, keeping Maven's
+`target/` artifacts free for builds on Windows.
+
 All pipeline stages use the workspace-root `.env` for database configuration (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`). Use **Configuration → Database connection** to choose a Cloud SQL instance, database, and user, or enter a manual connection. Cloud SQL lists come from the installed `gcloud` CLI and its signed-in account. **Test connection** performs a read-only connection check; **Save settings** updates `.env` for new portal runs without restarting. Passwords are masked, the eye button reveals only the password you enter, and leaving it blank preserves the saved password for the same host and user. Settings cannot be saved during an active pipeline. On the hosted portal (`PORTAL_MANAGED_CONFIG=true`) the connection and the mapping files are managed by the deployment and shown read-only; change them through the GitHub Environment or a pull request.
 
 The Windows launcher also reads `JAVA_HOME` from `.env`. To configure a new workspace, copy [.env.example](.env.example) to `.env` and fill in the values. Nested `.env` files are not loaded. Portal runs use the current root `.env` even if the launcher inherited older database variables; standalone CLI runs retain explicit environment overrides. The real `.env` is ignored by version control. Restart the backend after changing launcher settings such as `JAVA_HOME`.

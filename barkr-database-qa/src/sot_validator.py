@@ -87,7 +87,21 @@ def schema_mappings_for_table(rules: dict[str, Any], table_name: str) -> list[SO
     return [mapping for mapping in load_sot_mappings(rules) if normalize_key(mapping.db_table) == normalized_table]
 
 
+def allows_missing_text(mapping: SOTMapping) -> bool:
+    """User-approved missing-text policy for every asset type; typed values and asset routing stay strict."""
+    return (
+        mapping.normalized_json_key != "asset_type"
+        and (mapping.json_datatype or "").strip().lower() in {
+            "string", "string (options)", "string or null", "string or list of strings",
+        }
+        and normalize_pg_type(mapping.db_datatype).split("(")[0] in {"text", "character varying"}
+    )
+
+
 def validate_source_value(value: Any, mapping: SOTMapping) -> ValidationOutcome:
+    if allows_missing_text(mapping) and (value is None or value == "N/A"):
+        return ValidationOutcome(True, "NULLABILITY", "null or N/A allowed for missing text",
+                                 "Missing text is accepted by the missing-value policy.", value)
     if mapping.db_table == "MemorabiliaType" and mapping.db_column == "memorabilia_type":
         if not isinstance(value, str):
             return ValidationOutcome(False, "DATATYPE", "Sports, Automotive, or Pop Culture", "memorabilia_type must be a category string.")
@@ -105,7 +119,16 @@ def validate_source_value(value: Any, mapping: SOTMapping) -> ValidationOutcome:
             return ValidationOutcome(True, "DATATYPE", "finite numeric serialized as canonical decimal text", "Value is numeric and has a deterministic text representation for the VARCHAR column.", canonical)
         except (ValueError, TypeError, InvalidOperation):
             return ValidationOutcome(False, "DATATYPE", "finite numeric value serialized as text", f"{mapping.json_key} must be a finite number before text serialization.")
-    if (mapping.db_table == "CardPlayer" and mapping.db_column == "player") or (mapping.db_table == "LeagueTeam" and mapping.db_column == "team"):
+    if (mapping.db_table, mapping.db_column) in {("CardPlayer", "player"), ("CardLeagueTeam", "team")}:
+        values = value if isinstance(value, list) else [value]
+        if any(not isinstance(item, str) for item in values):
+            return ValidationOutcome(False, "DATATYPE", "string or list of strings", f"Every {mapping.json_key} value must be text.")
+        maximum = varchar_length(mapping.db_datatype) or 255
+        if any(len(item.strip()) > maximum for item in values):
+            return ValidationOutcome(False, "LENGTH", f"<= {maximum} characters per item", f"A {mapping.json_key} value exceeds VARCHAR({maximum}).")
+        normalized = list(dict.fromkeys(item.strip() for item in values if item.strip()))
+        return ValidationOutcome(True, "DATATYPE", "string or list of strings", "Ordered values fit the Card v2 link schema.", normalized)
+    if mapping.db_table == "LeagueTeam" and mapping.db_column == "team":
         if isinstance(value, list):
             if len(value) != 1:
                 return ValidationOutcome(False, "CARDINALITY", "one player/team value", f"{mapping.json_key} supports a scalar or one-element list; multiple or empty list values cannot fit the single foreign key.")
@@ -130,7 +153,9 @@ def validate_source_value(value: Any, mapping: SOTMapping) -> ValidationOutcome:
     db_type_text = (mapping.db_datatype or "").lower()
     process = (mapping.process_parsing_rule or "").lower()
     try:
-        if "boolean" in db_type_text or "boolean" in type_text or "bool" in type_text:
+        if normalize_key(mapping.asset_type) in {"card", "memorabilia"} and db_type_text == "uuid":
+            normalized = str(uuid.UUID(str(value)))
+        elif "boolean" in db_type_text or "boolean" in type_text or "bool" in type_text:
             normalized = parse_boolean(value, mapping)
         elif "integer" in type_text or "bigint" in type_text or type_text in {"int", "int64"}:
             normalized = parse_integer(value)

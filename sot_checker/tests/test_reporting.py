@@ -35,7 +35,8 @@ def test_unapproved_source_clearly_states_the_key_is_present(tmp_path):
 
 def test_missing_null_and_empty_string_have_distinct_csv_values(tmp_path):
     missing = next(i for i in report_for(tmp_path, missing="brand")["issues"] if i["column_name"] == "brand")
-    null = next(i for i in report_for(tmp_path, {"brand": None})["issues"] if i["column_name"] == "brand")
+    # Text such as brand accepts null (missing-text policy); a date still does not.
+    null = next(i for i in report_for(tmp_path, {"sale_date": None})["issues"] if i["column_name"] == "sale_date")
     assert csv_row(missing)["actual_value"] == "[KEY NOT PRESENT]"
     assert csv_row(null)["actual_value"] == "null"
     assert csv_row({**null, "actual_value": "", "actual_type": "string"})["actual_value"] == '""'

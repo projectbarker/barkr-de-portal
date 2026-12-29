@@ -24,8 +24,6 @@ from src import local_loader
 # Remove an entry once the verified dump has the column; _assert_mapped_columns_exist fails then.
 COLUMNS_NEWER_THAN_VERIFIED_DDL = {
     ("JetFeatures", "asset_listing_id"),
-    ("MemorabiliaFeatures", "asset_listing_id"),
-    ("MemorabiliaFeatures", "memorabilia_type_id"),
 }
 UNIFIED_DDL_PATH = Path(__file__).resolve().parents[2] / "sot_checker" / "SOT_Guidelines" / "barkr-unified-db-dev.sql"
 
@@ -513,55 +511,24 @@ def test_memorabilia_rules_match_workbooks_and_verified_schema():
     rules = json.loads((project_root / "config" / "sot_feature_rules" / "memorabilia.json").read_text(encoding="utf-8"))
     ddl = (project_root / "verified-barkr-database.sql").read_text(encoding="utf-8")
 
-    assert rules["source_workbook"] == "Memorabilia.xlsx"
-    assert rules["source_sheet"] == "Memorabilia_Features"
-    assert rules["process_workbook"] == "Memorabili_process.xlsx"
-    assert rules["process_sheet"] == "Memorabilia"
-    assert rules["mapping_count"] == len(rules["mappings"]) == 120
+    assert rules["source_workbook"] == "DM-QA SOT Features of All Assets  - Memorabilia.csv"
+    assert rules["source_sheet"] is None
+    assert rules["process_workbook"] == "Memorobila.xlsx"
+    assert rules["process_sheet"] == "MemorabiliaV2"
+    assert rules["mapping_count"] == len(rules["mappings"]) == 125
+    assert rules["feature_count"] == 58
     assert rules["features"]["memorabilia_type"]["allowed_values"] == ["Sports", "Automotive", "Pop Culture"]
-
-    assert not [mapping for mapping in rules["mappings"] if mapping.get("qa_excluded")]
-    type_mappings = [mapping for mapping in rules["mappings"] if mapping["json_key"] == "memorabilia_type"]
-    assert [(mapping["db_table"], mapping["db_column"]) for mapping in type_mappings] == [
-        ("MemorabiliaType", "memorabilia_type")
-    ]
-
     _assert_mapped_columns_exist(rules, ddl, "Memorabilia")
-
-    corrected = {
-        (mapping["db_table"], mapping["db_column"]): mapping
-        for mapping in rules["mappings"]
-        if mapping.get("schema_override_reason")
-    }
-    assert set(corrected) == {
-        ("MemorabiliaCondition", "condition"),
-        ("MemorabiliaPlayer", "player"),
-        ("MemorabiliaFranchise", "franchise"),
-    }
-    assert all(mapping["db_data_type"] == "character varying(255)" for mapping in corrected.values())
-
-    nullable_fields = {
-        "ah_low_estimate",
-        "ah_high_estimate",
-        "ah_bp_price",
-        "ah_low_estimate_usd",
-        "ah_high_estimate_usd",
-        "ah_bp_price_usd",
-        "ah_price",
-        "ah_price_usd",
-        "release_year",
-    }
-    for field in nullable_fields:
+    corrected = {(item["db_table"], item["db_column"]): item for item in rules["mappings"] if item.get("schema_override_reason")}
+    assert set(corrected) == {("MemorabiliaFeatures", "year_of_issuance")}
+    assert corrected[("MemorabiliaFeatures", "year_of_issuance")]["db_nullable"] is True
+    for field in ("year_of_issuance", "release_year"):
         feature = rules["features"][field]
         assert feature["db_nullable"] is True
         assert feature["nullable"] is True
         assert feature["missing_value"]["allowed"] is True
-        assert "required_value" not in feature["rules"]
-        assert all(
-            "required" not in mapping["rules"]
-            for mapping in rules["mappings"]
-            if mapping.get("json_key") == field
-        )
+        assert "required" not in feature["rules"]
+    assert not any(key.startswith('ah_') for key in rules['features'])
 
 
 def test_input_validation_rejects_duplicate_ids(tmp_path: Path):
@@ -698,99 +665,34 @@ def test_jet_loader_anchors_features_and_lot_processing_to_same_auction_lot(monk
     ]
 
 
-def test_memorabilia_loader_anchors_features_and_lot_processing_to_same_auction_lot(monkeypatch):
+@pytest.mark.parametrize("asset,entry", [("Card", "load_card"), ("Memorabilia", "load_memorabilia")])
+def test_collectible_loader_uses_generalized_listing_entrypoint(monkeypatch, asset, entry):
     calls = []
-
-    class Cursor:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        def execute(self, query, params=()):
-            if "pg_advisory_xact_lock" in query:
-                calls.append(("advisory_lock", params[0]))
-
+    cursor = object()
+    from contextlib import nullcontext
     class Connection:
         def cursor(self):
-            return Cursor()
-
-    monkeypatch.setattr(local_loader.uuid, "uuid4", lambda: "auction-lot-mem-1")
-    monkeypatch.setattr(local_loader, "_select_one", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(local_loader, "_lookup_bigint", lambda *_args, **_kwargs: 1)
-    monkeypatch.setattr(local_loader, "_lookup_sale", lambda *_args, **_kwargs: "auction-sale-mem-1")
-    monkeypatch.setattr(local_loader, "_upsert_auction_lot", lambda _cur, lot_id, sale_id, _record: calls.append(("auction_lot", lot_id, sale_id)))
-    monkeypatch.setattr(local_loader, "_upsert_lot_processing", lambda _cur, json_id, lot_id, _record: calls.append(("lot_processing", json_id, lot_id)))
-    monkeypatch.setattr(local_loader, "_upsert_memorabilia", lambda _cur, lot_id, _record: calls.append(("memorabilia_features", lot_id)))
-
-    local_loader._load_record(
-        Connection(),
-        {"ID": "mem-json-1", "asset_type": "Memorabilia", "auction_house": "House", "currency": "USD"},
-    )
-
-    assert calls == [
-        ("advisory_lock", "mem-json-1"),
-        ("auction_lot", "auction-lot-mem-1", "auction-sale-mem-1"),
-        ("memorabilia_features", "auction-lot-mem-1"),
-        ("lot_processing", "mem-json-1", "auction-lot-mem-1"),
-    ]
+            return nullcontext(cursor)
+    record = {"ID": "synthetic-id", "asset_type": asset}
+    monkeypatch.setattr(local_loader, entry, lambda cur, value: calls.append((cur, value)))
+    local_loader._load_record(Connection(), record)
+    assert calls == [(cursor, record)]
 
 
 def test_memorabilia_loader_writes_all_three_subtype_branches_before_root(monkeypatch):
-    inserts = []
-
-    class Cursor:
-        def execute(self, query, params=()):
-            match = re.search(r'INSERT INTO "([^"]+)"', query)
-            if match:
-                inserts.append((match.group(1), params))
-
-    monkeypatch.setattr(local_loader, "_lookup_bigint", lambda *_args, **_kwargs: 1)
-    monkeypatch.setattr(local_loader, "_select_one", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(local_loader, "_next_bigint", lambda *_args, **_kwargs: 10)
-
-    local_loader._upsert_memorabilia(
-        Cursor(),
-        "lot-mem-1",
-        {
-            "personality": "Athlete",
-            "authentication": "PSA",
-            "condition": "Excellent",
-            "materials": "Cardboard",
-            "manufacturer": "Topps",
-            "sponsor_logos": "Nike",
-            "sport": "Baseball",
-            "league": "MLB",
-            "team": "Yankees",
-            "player": "Babe Ruth",
-            "game_used": True,
-            "rookie_item": False,
-            "driver": "N/A",
-            "series": "N/A",
-            "race_event": "N/A",
-            "vehicle_model": "N/A",
-            "auto_memorabilia_type": "N/A",
-            "race_used": False,
-            "franchise": "N/A",
-            "character": "N/A",
-            "actor_or_creator": "N/A",
-            "media_type": "N/A",
-            "publisher_or_studio": "N/A",
-            "genre": "N/A",
-            "prop_used": False,
-            "autographed": True,
-            "limited_edition": False,
-            "year_of_issuance": 1933,
-        },
-    )
-
-    assert [table for table, _params in inserts] == [
-        "MemorabiliaSportFeatures",
-        "MemorabiliaAutomotiveFeature",
-        "MemorabiliaPopCultureFeatures",
-        "MemorabiliaFeatures",
-    ]
+    from src import collectible_loader
+    calls = []
+    def lookup(cur, table, pk, values):
+        if table in {"MemorabiliaSportFeatures", "MemorabiliaAutomotiveFeature", "MemorabiliaPopCultureFeatures"}:
+            calls.append(table)
+        return 1
+    monkeypatch.setattr(collectible_loader, "get_or_create_identity", lookup)
+    monkeypatch.setattr(collectible_loader, "_upsert_features", lambda cur, table, *args: calls.append(table))
+    collectible_loader.insert_memorabilia_features(None, {
+        "game_used": True, "rookie_item": False, "race_used": False, "prop_used": False,
+        "autographed": True, "limited_edition": False, "year_of_issuance": None,
+    }, "listing-id")
+    assert calls == ["MemorabiliaSportFeatures", "MemorabiliaAutomotiveFeature", "MemorabiliaPopCultureFeatures", "MemorabiliaFeatures"]
 
 
 def test_jet_loader_uses_exact_workbook_conversions():

@@ -15,6 +15,7 @@ from .watch_loader import LOOKUPS as WATCH_LOOKUPS, BOOLEAN_FIELDS as WATCH_BOOL
 from .artwork_normalization import normalize_artwork_record, unit_is_missing_without_dimensions
 from .car_loader import normalize_car_record, LOOKUPS as CAR_LOOKUPS, BOOLEAN_FIELDS as CAR_BOOLEAN_FIELDS
 from .gpu_contract import COUNT_ROWS as GPU_COUNT_FIELDS, evaluate_gpu_contract, parse_count as parse_gpu_count
+from .missing_text_policy import matches_required_text_fallback, conversion_evidence, POLICY_MESSAGE
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -178,9 +179,9 @@ ASSET_LOOKUP_RELATIONSHIPS = {
         "JewelryCountry": ("JewelryFeatures", "country_id", "country_id", ("country_of_origin",)),
     },
     "card": {
-        "CardPlayer": ("CardFeatures", "player_id", "player_id", ("player",)),
+        "CardPlayer": ("CardFeaturesPlayer", "player_id", "player_id", ("player",)),
         "Sport": ("CardFeatures", "sport_id", "sport_id", ("sport",)),
-        "LeagueTeam": ("CardFeatures", "league_team_id", "league_team_id", ("team", "league")),
+        "CardLeagueTeam": ("CardFeaturesLeagueTeam", "league_team_id", "league_team_id", ("team", "league")),
         "CardEvent": ("CardFeatures", "event_id", "event_id", ("event",)),
         "CardManufacturer": ("CardFeatures", "manufacturer_id", "manufacturer_id", ("manufacturer", "country")),
         "CardAutograph": ("CardFeatures", "autograph_id", "autograph_id", ("autograph_grade", "autograph_type")),
@@ -933,6 +934,9 @@ def _verify_focused_field(
     column_map: dict[str, set[str]],
     source_available: bool = True,
 ) -> dict[str, Any]:
+    if (asset_type == 'card' and mapping.get('db_table') == 'CardLeagueTeam'
+            and 'CardLeagueTeam' not in table_names and 'LeagueTeam' in table_names):
+        mapping = {**mapping, 'db_table': 'LeagueTeam'}
     json_key = str(mapping.get("json_key"))
     table = mapping.get("db_table")
     column = mapping.get("db_column_normalized") or mapping.get("db_column")
@@ -978,6 +982,9 @@ def _verify_focused_field(
         )
 
     relation = _lookup_relationship(asset_type, table)
+    if (asset_type == 'card' and relation and relation[0] in {'CardFeaturesPlayer', 'CardFeaturesLeagueTeam'}
+            and relation[0] not in table_names and relation[1] in column_map.get(table_names.get('CardFeatures'), set())):
+        relation = ('CardFeatures', *relation[1:])
     if relation:
         return _verify_foreign_key_field(
             conn, qa_run_id, source_file, record_index, record, mapping, context,
@@ -1179,6 +1186,9 @@ def _verify_gpu_workbook_checks(conn, qa_run_id, source_file, record_index, reco
     system_available = bool(system_rows and system_rows[0]["status"] == "PASS")
     if system_available:
         values["system_type"] = system_rows[0]["actual_value"]
+        if system_rows[0].get("comparison_method") == "DOCUMENTED_REQUIRED_TEXT_FALLBACK":
+            # The stored N/A stands for a missing source value: the workbook rule for a missing system_type applies.
+            values["system_type"] = None
     for field in ("asset_type", "data_source"):
         verified = next((row for row in field_rows if row.get("field") == field and row["status"] == "PASS"), None)
         if verified:
@@ -1259,6 +1269,8 @@ def _verify_direct_field(
         params = (json_key, identifier_value)
         query_parameters = {"json_key": json_key, identifier_column: identifier_value}
 
+    used_text_fallback = False
+    used_description_trim = False
     if column not in columns:
         query_rows, error = _run_select(conn, sql_template, params)
     if error:
@@ -1279,14 +1291,27 @@ def _verify_direct_field(
         else:
             status = "PASS" if _values_equal(expected, actual, mapping) else "FAIL"
             message = "Database value matches the source JSON." if status == "PASS" else "Database value does not match the source JSON."
+            if column in columns and matches_required_text_fallback(record, mapping, actual):
+                status, message, used_text_fallback = 'PASS', POLICY_MESSAGE, True
+            elif column in columns and status == 'FAIL' and _matches_description_trim(record, mapping, actual):
+                status, used_description_trim = 'PASS', True
+                message = 'Database text matches the source after the documented loader trim of leading/trailing whitespace.'
 
     comparison_method = _comparison_method(mapping) if source_available else "DATABASE_VALUE_AND_REQUIREDNESS"
+    evidence = _source_evidence(mapping, source_available)
+    if used_text_fallback:
+        comparison_method = 'DOCUMENTED_REQUIRED_TEXT_FALLBACK'
+        evidence.update(conversion_evidence())
+    elif used_description_trim:
+        comparison_method = 'DOCUMENTED_TEXT_TRIM'
+        evidence.update(source_value_missing=False, loading_policy='CARD_MEMORABILIA_DESCRIPTION_TRIM',
+                        storage_transformation='TRIM_LEADING_TRAILING_WHITESPACE', normalized_expected_value=actual)
     return _detailed_result(
         qa_run_id, source_file, record_index, record, check_id, "FIELD_VALUE", json_key, table, column,
         expected, actual, status, message, f"field_{_check_token(table).lower()}_{_check_token(column).lower()}",
         sql_template, query_parameters, comparison_method, record_identifier,
         query_executed=query_executed,
-        source_evidence=_source_evidence(mapping, source_available),
+        source_evidence=evidence,
     )
 
 
@@ -1310,6 +1335,9 @@ def _verify_foreign_key_field(
     referenced_table = str(mapping.get("db_table"))
     resolved_column = str(mapping.get("db_column_normalized") or mapping.get("db_column"))
     source_table, source_fk, referenced_pk, _business_columns = relation
+    if source_table in {"CardFeaturesPlayer", "CardFeaturesLeagueTeam"}:
+        return _verify_card_links(conn, qa_run_id, source_file, record_index, record, mapping,
+                                  context, table_names, relation, check_id, record_identifier, source_available)
     source_actual = table_names.get(source_table)
     referenced_actual = table_names.get(referenced_table)
     identifier_column, identifier_value = _table_identifier(
@@ -1371,6 +1399,7 @@ def _verify_foreign_key_field(
     foreign_key_value = None
     referenced_record_id = None
     actual = None
+    used_text_fallback = False
     if error:
         status, message = "QUERY_ERROR", f"Foreign-key query failed: {error}"
     elif len(query_rows) == 0:
@@ -1411,6 +1440,10 @@ def _verify_foreign_key_field(
         elif source_table == "CarFeatures" and referenced_table in CAR_LOOKUPS and all(
                 _is_nullish(referenced_row.get(field)) for field in CAR_LOOKUPS[referenced_table][1]):
             status, message = "FAIL", "Required Car lookup contains no source attributes; all-null placeholder rows are not allowed."
+        elif (optional_asset_lookup and empty_lookup and referenced_record_id is not None
+              and matches_required_text_fallback(record, mapping, actual)):
+            # The portal loaders store "N/A" for missing required text; the engine CLI keeps NULL (branch above).
+            status, message, used_text_fallback = 'PASS', POLICY_MESSAGE, True
         elif optional_asset_lookup and empty_lookup:
             status, message = "FAIL", f"Source lookup attributes are missing; the {asset_label} reference should be NULL instead of pointing to a lookup row."
         elif not source_available:
@@ -1427,20 +1460,101 @@ def _verify_foreign_key_field(
             if (not optional_asset_lookup
                     and _is_required_fallback(expected, actual, referenced_table, resolved_column, record)):
                 status = "PASS"
-                message = "Source value is null; the required foreign key resolves to the configured Unknown fallback."
+                message = "Source value is null; the required foreign key resolves to the configured required-text fallback."
+            if foreign_key_value is not None and referenced_record_id is not None and matches_required_text_fallback(record, mapping, actual):
+                status, message, used_text_fallback = 'PASS', POLICY_MESSAGE, True
 
+    evidence = _source_evidence(mapping, source_available)
+    comparison_method = 'FOREIGN_KEY_INTEGRITY_WITHOUT_SOURCE' if not source_available else 'FOREIGN_KEY_RESOLUTION_AND_VALUE_MATCH'
+    if used_text_fallback:
+        comparison_method = 'DOCUMENTED_REQUIRED_TEXT_FALLBACK'
+        evidence.update(conversion_evidence())
     return _detailed_result(
         qa_run_id, source_file, record_index, record, check_id, "FOREIGN_KEY_RESOLUTION", json_key,
         referenced_table, resolved_column, expected, actual, status, message,
         f"fk_{_check_token(source_table_for_result).lower()}_{_check_token(source_column_for_result).lower()}_{_check_token(resolved_column).lower()}",
         sql_template, query_parameters,
-        "FOREIGN_KEY_INTEGRITY_WITHOUT_SOURCE" if not source_available else "FOREIGN_KEY_RESOLUTION_AND_VALUE_MATCH",
+        comparison_method,
         record_identifier,
-        source_evidence=_source_evidence(mapping, source_available), source_table=source_table_for_result,
+        source_evidence=evidence, source_table=source_table_for_result,
         source_column=source_column_for_result, referenced_table=referenced_table,
         referenced_column=referenced_pk, resolved_column=resolved_column,
         foreign_key_value=foreign_key_value, referenced_record_identifier=referenced_record_id,
         query_executed=query_executed,
+    )
+
+
+def _verify_card_links(conn, qa_run_id, source_file, record_index, record, mapping,
+                       context, table_names, relation, check_id, record_identifier, source_available):
+    """Resolve every ordered link, retaining orphan and cardinality evidence."""
+    source, fk, pk, business_columns = relation
+    referenced = mapping["db_table"]
+    column = mapping.get("db_column_normalized") or mapping["db_column"]
+    key = str(mapping["json_key"])
+    order = "player_order" if source == "CardFeaturesPlayer" else "team_order"
+    card_id = (context.get("feature") or {}).get("card_id")
+    if source not in table_names or card_id is None:
+        return _detailed_result(
+            qa_run_id, source_file, record_index, record, check_id, "FOREIGN_KEY_RESOLUTION", key,
+            referenced, column, None, None, "SKIPPED_DEPENDENCY_FAILURE",
+            "Card feature or v2 link table is unavailable; apply the Card/Memorabilia migration.",
+            None, None, {}, "ORDERED_CARD_LINKS", record_identifier, query_executed=False,
+        )
+    same_key = ' AND '.join(f'dup.{_qid(field)} IS NOT DISTINCT FROM ref.{_qid(field)}' for field in business_columns)
+    duplicate_count = f'(SELECT count(*) FROM {_qid(table_names[referenced])} dup WHERE {same_key})'
+    sql = (f'SELECT src.{_qid(fk)} AS "foreign_key_value", src.{_qid(order)} AS "link_order", '
+           f'ref.{_qid(pk)} AS "referenced_record_id", to_jsonb(ref) AS "referenced_row", '
+           f'{duplicate_count} AS "business_key_count" '
+           f'FROM {_qid(table_names[source])} AS src LEFT JOIN {_qid(table_names[referenced])} AS ref '
+           f'ON src.{_qid(fk)}=ref.{_qid(pk)} WHERE src."card_id"=%s ORDER BY src.{_qid(order)};')
+    cache = context.setdefault("_card_link_row_cache", {})
+    cache_key = (source, str(card_id))
+    executed = cache_key not in cache
+    if executed:
+        cache[cache_key] = _run_select(conn, sql, (card_id,))
+    query_rows, error = cache[cache_key]
+    actual = [(row.get("referenced_row") or {}).get(column) for row in query_rows]
+    expected = None
+    if source_available:
+        raw = record.get(key)
+        values = raw if isinstance(raw, list) else [raw]
+        expected = list(dict.fromkeys(str(value).strip() for value in values
+                                     if value is not None and str(value).strip())) or ["N/A"]
+        if key == "league":
+            expected = expected * len(query_rows)
+    if error:
+        status, message = "QUERY_ERROR", f"Card link query failed: {error}"
+    elif not query_rows:
+        status, message = "MISSING_RECORD", f"No {source} rows matched this card."
+    elif any(row.get("referenced_record_id") is None for row in query_rows):
+        status, message = "ORPHAN_FOREIGN_KEY", f"A {source} reference does not resolve to {referenced}."
+    elif [row.get("link_order") for row in query_rows] != list(range(1, len(query_rows) + 1)):
+        status, message = "FAIL", "Card link order must be consecutive, starting at 1."
+    elif len({row.get("foreign_key_value") for row in query_rows}) != len(query_rows):
+        status, message = "DUPLICATE", "A lookup row is linked to this card more than once."
+    elif any(row.get('business_key_count', 1) > 1 for row in query_rows):
+        status, message = "DUPLICATE", f"{referenced} contains multiple rows for a linked business key."
+    elif not source_available:
+        status, message = "PASS", "Every ordered Card reference resolves; original JSON evidence was not available."
+    else:
+        status = "PASS" if expected == actual else "FAIL"
+        message = "All ordered Card values match the source JSON." if status == "PASS" else "Ordered Card values or their count differ from the source JSON."
+    evidence = _source_evidence(mapping, source_available)
+    comparison_method = 'ORDERED_CARD_LINKS'
+    if status == 'PASS' and source_available and matches_required_text_fallback(record, mapping, actual):
+        message = POLICY_MESSAGE
+        comparison_method = 'DOCUMENTED_REQUIRED_TEXT_FALLBACK'
+        evidence.update(conversion_evidence(actual))
+        expected = record.get(key)  # Keep original null/blank input visible in reports.
+    return _detailed_result(
+        qa_run_id, source_file, record_index, record, check_id, "FOREIGN_KEY_RESOLUTION", key,
+        referenced, column, expected, actual, status, message, f"card_links_{key}", sql,
+        {"card_id": card_id}, comparison_method, record_identifier,
+        source_evidence=evidence, source_table=source, source_column=fk,
+        referenced_table=referenced, referenced_column=pk, resolved_column=column,
+        foreign_key_value=[row.get("foreign_key_value") for row in query_rows],
+        referenced_record_identifier=[row.get("referenced_record_id") for row in query_rows],
+        query_executed=executed,
     )
 
 
@@ -1475,6 +1589,8 @@ def _verify_lookup_duplicates(
                 and row.get("foreign_key_value") is not None):
             by_table_column[("ArtworkMaterial", "medium_id")] = row["foreign_key_value"]
     relationships = {**COMMON_LOOKUP_RELATIONSHIPS, **ASSET_LOOKUP_RELATIONSHIPS.get(asset_type, {})}
+    if asset_type == 'card' and 'LeagueTeam' in table_names and 'CardLeagueTeam' not in table_names:
+        relationships['LeagueTeam'] = ('CardFeatures', 'league_team_id', 'league_team_id', ('team', 'league'))
     for table, (_source_table, _source_fk, _referenced_pk, business_columns) in relationships.items():
         actual_table = table_names.get(table)
         if not actual_table or not all(column in column_map.get(actual_table, set()) for column in business_columns):
@@ -1698,6 +1814,8 @@ def _query_catalog(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _lookup_relationship(asset_type: str, table: str) -> tuple[str, str, str, tuple[str, ...]] | None:
+    if asset_type == 'card' and table == 'LeagueTeam':
+        return ('CardFeatures', 'league_team_id', 'league_team_id', ('team', 'league'))
     if table == "ArtworkMedium" and asset_type == "artwork":
         return ("ArtworkFeatures", "material_id", "medium_id", ("medium",))
     return COMMON_LOOKUP_RELATIONSHIPS.get(table) or ASSET_LOOKUP_RELATIONSHIPS.get(asset_type, {}).get(table)
@@ -1726,6 +1844,8 @@ def _table_identifier(
     record: dict[str, Any],
     context: dict[str, dict[str, Any] | None],
 ) -> tuple[str | None, Any]:
+    if table in {"CardFeaturesPlayer", "CardFeaturesLeagueTeam"}:
+        return "card_id", (context.get("feature") or {}).get("card_id")
     if table == "AssetPrice" and asset_type in {"artwork", "watch", "jewelry", "card", "memorabilia", "jet", "car", "gpu"}:
         item = context.get("auction_lot") or {}
         return "asset_listing_id", item.get("asset_listing_id")
@@ -2129,7 +2249,8 @@ def _resolve_table_names(conn) -> dict[str, str]:
         )
         existing = [row[0] for row in cur.fetchall()]
     by_key = {_identifier_key(table): table for table in existing}
-    return {table: by_key[_identifier_key(table)] for table in ALL_BARKR_TABLES if _identifier_key(table) in by_key}
+    supported_tables = (*ALL_BARKR_TABLES, 'LeagueTeam')  # Legacy Card readback is supported without requiring that table in fresh v2 schemas.
+    return {table: by_key[_identifier_key(table)] for table in supported_tables if _identifier_key(table) in by_key}
 
 
 def _column_map(conn) -> dict[str, set[str]]:
@@ -2211,6 +2332,9 @@ def _coerce_expected_for_record(record: dict[str, Any], mapping: dict[str, Any])
     table = mapping.get("db_table")
     column = mapping.get("db_column_normalized") or mapping.get("db_column")
     value = record.get(mapping.get("json_key"))
+    if (str(record.get("asset_type", "")).strip().lower() in {"card", "memorabilia"}
+            and mapping.get("json_key") == "data_source" and isinstance(value, str)):
+        return {"auction": "Auction", "marketplace": "Marketplace", "subscription": "Subscription"}.get(value.strip().casefold(), value.strip())
     if str(record.get("asset_type", "")).strip().lower() == "car":
         value = normalize_car_record(record).get(mapping.get("json_key"))
         return _coerce_expected(value, mapping)
@@ -2236,6 +2360,18 @@ def _coerce_expected_for_record(record: dict[str, Any], mapping: dict[str, Any])
     return _coerce_expected(record.get(mapping.get("json_key")), mapping)
 
 
+def _matches_description_trim(record: dict[str, Any], mapping: dict[str, Any], actual: Any) -> bool:
+    """Match the collectible loaders' optional_text() conversion, preserving raw evidence."""
+    if (str(record.get('asset_type', '')).strip().lower() not in {'card', 'memorabilia'}
+            or mapping.get('db_table') != 'AssetListing'
+            or (mapping.get('db_column_normalized') or mapping.get('db_column')) != 'description_block'
+            or mapping.get('json_key') != 'description_block'):
+        return False
+    raw = record.get('description_block')
+    return (isinstance(raw, str) and isinstance(actual, str)
+            and raw != raw.strip() and bool(raw.strip()) and actual == raw.strip())
+
+
 def _values_equal(expected: Any, actual: Any, mapping: dict[str, Any]) -> bool:
     if _is_nullish(expected):
         expected = None
@@ -2243,6 +2379,12 @@ def _values_equal(expected: Any, actual: Any, mapping: dict[str, Any]) -> bool:
         actual = None
     if expected is None or actual is None:
         return expected is None and actual is None
+    if (mapping.get('db_table') == 'DataSource'
+            and (mapping.get('db_column_normalized') or mapping.get('db_column')) == 'data_source'
+            and isinstance(expected, str) and isinstance(actual, str)):
+        # Portal loaders resolve this lookup with LOWER(data_source), so an
+        # existing lowercase row and a newly canonicalized value are equivalent.
+        return expected.strip().lower() == actual.strip().lower()
     db_type = str(mapping.get("db_data_type") or mapping.get("data_type") or "").lower()
     if any(token in db_type for token in ("numeric", "double", "integer", "bigint")):
         try:

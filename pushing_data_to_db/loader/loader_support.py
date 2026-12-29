@@ -221,6 +221,32 @@ def acquire_json_lock_and_check_duplicate(cur, json_id: uuid.UUID) -> uuid.UUID 
     return row[0] if row else None
 
 
+def card_storage(cur) -> tuple[bool, str]:
+    """Choose the complete live Card layout; never create or rename tables."""
+    key = ('schema', 'card_storage')
+    known = _known(cur, key)
+    if known is not None:
+        return known
+    cur.execute("SELECT current_database(), current_user, has_schema_privilege(current_user, 'public', 'USAGE')")
+    database, user, usage = cur.fetchone()
+    if not usage:
+        raise ValueError(f'Database {database}: user {user} needs USAGE on schema public before loading Card records.')
+    cur.execute('''SELECT
+        to_regclass('public."LeagueTeam"') IS NOT NULL,
+        to_regclass('public."CardLeagueTeam"') IS NOT NULL,
+        to_regclass('public."CardFeaturesPlayer"') IS NOT NULL,
+        to_regclass('public."CardFeaturesLeagueTeam"') IS NOT NULL''')
+    legacy, modern, players, teams = cur.fetchone()
+    if modern and players and teams:
+        storage = (True, 'CardLeagueTeam')
+    elif legacy and not (modern or players or teams):
+        storage = (False, 'LeagueTeam')
+    else:
+        raise ValueError(f'Database {database} has an incomplete Card schema. Use the existing LeagueTeam/scalar layout '
+                         'or apply the complete Card v2 migration; no automatic schema changes were made.')
+    return _remember(cur, key, storage)
+
+
 def iter_json_array(path: Path, error=ValueError) -> Iterator[dict[str, Any]]:
     """Yield the records of a top-level JSON array one at a time; `error` is the loader's ValidationError."""
     with path.open("r", encoding="utf-8") as handle:

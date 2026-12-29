@@ -4,7 +4,7 @@
 Barkr Unified Asset Database Q4 loader for Card.
 
 Grounded in:
-- barkr-unified-db-dev(5).sql
+- barkr-unified-db-dev.sql with the 2026-12-28 Card/Memorabilia v2 migration
 - Q4 SOT Barkr DB Guide - Card.csv
 - the standardized Card JSON reference files supplied with this loader generation task.
 
@@ -44,6 +44,7 @@ from dotenv import load_dotenv
 if __package__:
     from .loader_support import (
         LoaderSession,
+        card_storage,
         acquire_json_lock_and_check_duplicate,
         count_json_array,
         get_or_create_identity,
@@ -53,6 +54,7 @@ if __package__:
 else:  # Direct execution: python loader/barkr_<asset>_db_loader.py
     from loader_support import (  # type: ignore
         LoaderSession,
+        card_storage,
         acquire_json_lock_and_check_duplicate,
         count_json_array,
         get_or_create_identity,
@@ -253,17 +255,23 @@ def canonical_numeric_text(value: Any, field: str, *, nullable: bool = True) -> 
     return text or "0"
 
 
-def one_text(value: Any, field: str) -> str:
-    """Accept scalar or one-element list; reject multi-element cardinality."""
-    if isinstance(value, list):
-        if len(value) == 0:
-            return NA_TEXT
-        if len(value) > 1:
-            raise ValidationError(
-                f"{field} has {len(value)} values, but the Q4 schema has only one FK and no junction table"
-            )
-        value = value[0]
-    return required_text(value, field)
+def text_list(value: Any, field: str) -> list[str]:
+    """Return a string-or-list field as a list of distinct texts, in JSON order.
+
+    The SOT allows player/team to be a string or a list of strings. Blank entries
+    are skipped and repeats are kept once (the link tables' primary keys require
+    it). Following the null policy for required lookups, a missing or empty value
+    becomes ["N/A"], so every card keeps at least one player and one team link.
+    """
+    items = value if isinstance(value, list) else [value]
+    texts: list[str] = []
+    for item in items:
+        if is_missing(item):
+            continue
+        text = required_text(item, field)
+        if text not in texts:
+            texts.append(text)
+    return texts or [NA_TEXT]
 
 
 def normalize_data_source(value: Any) -> str:
@@ -443,20 +451,28 @@ def insert_processing(
 
 
 def insert_asset_features(cur, item: Mapping[str, Any], asset_listing_id: uuid.UUID) -> None:
-    player = one_text(item.get("player"), "player")
-    team = one_text(item.get("team"), "team")
+    uses_links, team_table = card_storage(cur)
+    players = text_list(item.get("player"), "player")
+    teams = text_list(item.get("team"), "team")
+    if not uses_links and (len(players) > 1 or len(teams) > 1):
+        raise ValidationError('This database stores one player and one team per CardFeatures row. '
+                              'Multiple values require the Card v2 link tables; no source values were discarded.')
     league = required_text(item.get("league"), "league")
 
-    player_id = get_or_create_identity(
-        cur, "CardPlayer", "player_id", {"player": player}
-    )
+    player_ids = [
+        get_or_create_identity(cur, "CardPlayer", "player_id", {"player": player})
+        for player in players
+    ]
     sport_id = get_or_create_identity(
         cur, "Sport", "sport_id",
         {"sport": required_text(item.get("sport"), "sport")},
     )
-    league_team_id = get_or_create_identity(
-        cur, "LeagueTeam", "league_team_id", {"league": league, "team": team}
-    )
+    league_team_ids = [
+        get_or_create_identity(
+            cur, team_table, "league_team_id", {"league": league, "team": team}
+        )
+        for team in teams
+    ]
     event_id = get_or_create_identity(
         cur, "CardEvent", "event_id",
         {"event": required_text(item.get("event"), "event")},
@@ -487,23 +503,25 @@ def insert_asset_features(cur, item: Mapping[str, Any], asset_listing_id: uuid.U
         },
     )
 
+    card_id = uuid.uuid4()
+    legacy_columns = '' if uses_links else ', player_id, league_team_id'
+    legacy_placeholders = '' if uses_links else ', %s, %s'
+    legacy_values = () if uses_links else (player_ids[0], league_team_ids[0])
     cur.execute(
-        """
+        f"""
         INSERT INTO "CardFeatures"
-            (card_id, asset_listing_id, player_id, sport_id, league_team_id, event_id,
+            (card_id, asset_listing_id, sport_id, event_id,
              card_name, series, year_of_issuance, card_number, manufacturer_id,
              rookie_card, autograph, autograph_id, certification_number, grading_id,
              game_memorabilia, serial_number, insert, short_print, hall_of_famer,
-             cert_of_authenticity, condition_note, special_note)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+             cert_of_authenticity, condition_note, special_note{legacy_columns})
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s{legacy_placeholders})
         """,
         (
-            uuid.uuid4(),
+            card_id,
             asset_listing_id,
-            player_id,
             sport_id,
-            league_team_id,
             event_id,
             optional_text(item.get("card_name"), "card_name"),
             optional_text(item.get("series"), "series"),
@@ -523,11 +541,32 @@ def insert_asset_features(cur, item: Mapping[str, Any], asset_listing_id: uuid.U
             parse_bool(item.get("cert_of_authenticity"), "cert_of_authenticity"),
             optional_text(item.get("condition_note"), "condition_note"),
             optional_text(item.get("special_note"), "special_note"),
+            *legacy_values,
         ),
     )
 
+    # One link row per player / team, keeping the JSON order (1, 2, 3 ...).
+    # Two spellings that resolve to the same lookup row are linked once.
+    for order, player_id in enumerate(dict.fromkeys(player_ids) if uses_links else (), start=1):
+        cur.execute(
+            """
+            INSERT INTO "CardFeaturesPlayer" (card_id, player_id, player_order)
+            VALUES (%s, %s, %s)
+            """,
+            (card_id, player_id, order),
+        )
+    for order, league_team_id in enumerate(dict.fromkeys(league_team_ids) if uses_links else (), start=1):
+        cur.execute(
+            """
+            INSERT INTO "CardFeaturesLeagueTeam" (card_id, league_team_id, team_order)
+            VALUES (%s, %s, %s)
+            """,
+            (card_id, league_team_id, order),
+        )
+
 
 def load_record(cur, item: Mapping[str, Any]) -> tuple[str, uuid.UUID | None]:
+    card_storage(cur)  # Diagnose layout/permissions before the first record write.
     json_id = parse_uuid(item.get("ID"), "ID")
     existing_listing = acquire_json_lock_and_check_duplicate(cur, json_id)
     if existing_listing is not None:

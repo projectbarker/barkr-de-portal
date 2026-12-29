@@ -7,7 +7,7 @@ from .file_source import JsonDataSource
 from .models import QAIssue, new_run_id
 from .qa_engine import QAExecution
 from .rule_loader import is_enabled
-from .sot_validator import mappings_for_source_record, validate_source_value
+from .sot_validator import allows_missing_text, load_sot_mappings, mappings_for_source_record, validate_source_value
 from .validators.common import ValidatorResult, column_rule_config, configured_required_fields, make_issue, table_subset
 from .validators.range import _needs_non_negative, _needs_positive
 from .validators.usd_pair import _configured_pairs
@@ -102,6 +102,7 @@ def _run_file_validator(cli_rule: str, data_source: JsonDataSource, schema: dict
 def _validate_required(data_source, schema, rules, qa_run_id, table_filter) -> ValidatorResult:
     issues = []
     checks = 0
+    missing_text_columns = _missing_text_columns(rules)
     for table in table_subset(schema, table_filter).values():
         required_columns = configured_required_fields(rules, table.name)
         for column in sorted(required_columns):
@@ -110,7 +111,7 @@ def _validate_required(data_source, schema, rules, qa_run_id, table_filter) -> V
             checks += table.row_count
             for record in data_source.records_for(table.name):
                 actual = record.get(column)
-                if _is_empty(actual):
+                if _is_empty(actual) and not _accepted_missing_text(record, column, missing_text_columns):
                     issues.append(make_issue(qa_run_id, rules, table.name, column, _record_id(table, record), "REQ-001", "Required field must be populated", "REQUIRED_FIELD", "required_field", actual, "non-null and non-empty", f"{table.name}.{column} is required but is null or empty."))
     return ValidatorResult(issues, checks, [])
 
@@ -144,11 +145,8 @@ def _validate_datatypes(data_source, schema, rules, qa_run_id, table_filter) -> 
                         pass
             if str(record.get("asset_type", "")).strip().lower() == "memorabilia":
                 checks += 1
-                issues.append(make_issue(qa_run_id, rules, table.name, "memorabilia_type", _record_id(table, record), "MEMORABILIA-SCHEMA-CONFLICT-001", "Memorabilia category branches must be loadable", "SCHEMA_CONFLICT", "required_field", record.get("memorabilia_type"), "resolved required-FK/category-specific representation", "Workbook requires Sports, Automotive, and Pop Culture branch FKs while inactive categories use N/A values that cannot satisfy required typed fields. Stop this record until the schema conflict is resolved; do not convert N/A or invent sentinel rows."))
-            if str(record.get("asset_type", "")).strip().lower() == "card":
-                checks += 1
-                if _is_empty(record.get("autograph_grade")) or _is_empty(record.get("autograph_type")):
-                    issues.append(make_issue(qa_run_id, rules, table.name, "autograph_id", _record_id(table, record), "CARD-AUTOGRAPH-001", "Required CardAutograph reference must resolve", "FOREIGN_KEY", "datatype", {"autograph_grade": record.get("autograph_grade"), "autograph_type": record.get("autograph_type")}, "autograph_grade and autograph_type", "CardFeatures.autograph_id is required; missing metadata cannot be replaced with a placeholder. This record has a source/schema conflict and must be resolved before loading."))
+                if any(type(record.get(field)) is not bool for field in ('game_used', 'rookie_item', 'race_used', 'prop_used')):
+                    issues.append(make_issue(qa_run_id, rules, table.name, "memorabilia_type", _record_id(table, record), "MEMORABILIA-SCHEMA-CONFLICT-001", "Memorabilia category branches must be loadable", "SCHEMA_CONFLICT", "required_field", record.get("memorabilia_type"), "native booleans for all required category branch flags", "All three category branches require boolean flags. Missing values or N/A text cannot be represented as booleans; resolve those source values without inventing true/false defaults."))
             mappings = mappings_for_source_record(rules, record)
             if not mappings:
                 mappings = _legacy_table_mappings(rules, table.name, table.columns)
@@ -219,18 +217,25 @@ def _validate_null_empty(data_source, schema, rules, qa_run_id, table_filter) ->
 def _validate_format(data_source, schema, rules, qa_run_id, table_filter) -> ValidatorResult:
     issues = []
     checks = 0
+    missing_text_columns = _missing_text_columns(rules)
+    config_cache = {}
     for table in table_subset(schema, table_filter).values():
         for column in table.columns:
-            column_rules = column_rule_config(rules, table.name, column)
-            configured = column_rules.get("rules", [])
-            checks_currency = "currency_code" in configured or column == "currency_code"
-            allowed_values = column_rules.get("allowed_values")
-            if not checks_currency and not allowed_values:
-                continue
-            checks += table.row_count
             for record in data_source.records_for(table.name):
+                asset = str(record.get("asset_type", "")).strip().lower()
+                scope = asset if asset in {"card", "memorabilia"} else None
+                cache_key = (table.name, column, scope)
+                if cache_key not in config_cache:
+                    config_cache[cache_key] = column_rule_config(rules, table.name, column, asset_type=scope)
+                column_rules = config_cache[cache_key]
+                configured = column_rules.get("rules", [])
+                checks_currency = "currency_code" in configured or column == "currency_code"
+                allowed_values = column_rules.get("allowed_values")
+                if not checks_currency and not allowed_values:
+                    continue
+                checks += 1
                 actual = record.get(column)
-                if actual is None:
+                if actual is None or _accepted_missing_text(record, column, missing_text_columns):
                     continue
                 if checks_currency and not _is_currency(actual):
                     issues.append(make_issue(qa_run_id, rules, table.name, column, _record_id(table, record), "FORMAT-001", "Currency code must be ISO-like", "FORMAT", "format", actual, "three uppercase letters", f"{table.name}.{column} is not a three-letter uppercase currency code."))
@@ -265,13 +270,14 @@ def _validate_range(data_source, schema, rules, qa_run_id, table_filter) -> Vali
 def _validate_urls(data_source, schema, rules, qa_run_id, table_filter) -> ValidatorResult:
     issues = []
     checks = 0
+    missing_text_columns = _missing_text_columns(rules)
     for table in table_subset(schema, table_filter).values():
         url_columns = [name for name, col in table.columns.items() if col.data_type == "text" and ("url" in name.lower() or "url" in column_rule_config(rules, table.name, name).get("rules", []))]
         for column in url_columns:
             checks += table.row_count
             for record in data_source.records_for(table.name):
                 actual = record.get(column)
-                if _is_empty(actual):
+                if _is_empty(actual) or _accepted_missing_text(record, column, missing_text_columns):
                     continue
                 parsed = urlparse(str(actual))
                 if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -322,6 +328,7 @@ def _validate_duplicates(data_source, schema, rules, qa_run_id, table_filter) ->
 def _validate_consistency(data_source, schema, rules, qa_run_id, table_filter) -> ValidatorResult:
     issues = []
     checks = 0
+    missing_text_columns = _missing_text_columns(rules)
     for table in table_subset(schema, table_filter).values():
         for rule in rules.get("table_rules", {}).get(table.name, {}).get("_consistency", []):
             left = rule["left_column"]
@@ -334,6 +341,9 @@ def _validate_consistency(data_source, schema, rules, qa_run_id, table_filter) -
                 left_value = record.get(left)
                 right_value = record.get(right)
                 if _is_empty(left_value) or _is_empty(right_value):
+                    continue
+                if (_accepted_missing_text(record, left, missing_text_columns)
+                        or _accepted_missing_text(record, right, missing_text_columns)):
                     continue
                 if not _compare_values(left_value, right_value, operator):
                     issues.append(make_issue(qa_run_id, rules, table.name, left, _record_id(table, record), rule.get("rule_id", "CONSIST-001"), rule.get("rule_name", "Configured consistency rule"), "CONSISTENCY", "consistency", left_value, f"{operator} {right} ({right_value})", f"{table.name}.{left} failed configured consistency check against {right}."))
@@ -358,6 +368,29 @@ def _record_id(table, record: dict[str, Any]) -> str:
         if not _is_empty(record.get(key)):
             return str(record.get(key))
     return str(abs(hash(tuple(sorted((key, str(value)) for key, value in record.items())))))
+
+
+# Listing fields every asset writes to the same shared tables. Some generated mappings (Jet) omit them,
+# so a text field mapped to one of these tables for any asset counts as text for all of them.
+SHARED_LISTING_TABLES = frozenset({"Source", "DataSource", "Location", "SaleEvent", "AssetListing"})
+SHARED = "*"
+
+
+def _missing_text_columns(rules):
+    columns = {SHARED: set()}
+    for mapping in load_sot_mappings(rules):
+        if allows_missing_text(mapping):
+            columns.setdefault(mapping.asset_type.strip().lower(), set()).add(mapping.normalized_json_key)
+            if mapping.db_table in SHARED_LISTING_TABLES:
+                columns[SHARED].add(mapping.normalized_json_key)
+    return columns
+
+
+def _accepted_missing_text(record, column, columns):
+    value = record.get(column)
+    asset = str(record.get("asset_type", "")).strip().lower()
+    return ((value is None or value == "N/A")
+            and (column in columns.get(asset, set()) or column in columns[SHARED]))
 
 
 def _is_empty(value) -> bool:

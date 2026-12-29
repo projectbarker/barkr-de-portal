@@ -28,6 +28,7 @@ def authoritative_ddl_path(project_root: Path) -> Path:
 def ensure_barkr_schema(conn, project_root: Path, required_tables: tuple[str, ...], logger) -> SchemaStatus:
     ddl_path = authoritative_ddl_path(project_root).resolve()
     existing_tables = _public_table_names(conn)
+    _require_collectible_migration(conn, existing_tables, required_tables)
     coverage = calculate_schema_coverage(existing_tables, required_tables)
     if coverage.is_ready:
         with conn:
@@ -64,6 +65,24 @@ def ensure_barkr_schema(conn, project_root: Path, required_tables: tuple[str, ..
         raise
 
     return SchemaStatus(ddl_path=ddl_path, coverage=refreshed, initialized=True)
+
+
+def _require_collectible_migration(conn, existing_tables, required_tables):
+    """Never silently create an empty replacement for legacy collectible data."""
+    message = "Apply sql/migrations/20261228_card_memorabilia_v2.sql explicitly to reconcile the existing schema."
+    if "CardFeatures" in required_tables and "LeagueTeam" in existing_tables:
+        raise SchemaInitializationError(message)
+    for table in ("CardFeatures", "MemorabiliaFeatures"):
+        if table not in existing_tables or table not in required_tables:
+            continue
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT column_name, is_nullable FROM information_schema.columns "
+                        f"WHERE table_schema='public' AND table_name='{table}'")
+            columns = dict(cur.fetchall())
+        if columns and ("asset_listing_id" not in columns
+                        or (table == "MemorabiliaFeatures" and columns.get("year_of_issuance") == "NO")
+                        or (table == "CardFeatures" and any(columns.get(key) == "NO" for key in ("player_id", "league_team_id")))):
+            raise SchemaInitializationError(message)
 
 
 def _ensure_car_schema(conn, required_tables, logger) -> bool:
@@ -248,6 +267,11 @@ def _missing_table_ddl(sql_text: str, existing_tables: set[str], required_tables
         if not statement:
             continue
         match = re.match(r'(CREATE TABLE|ALTER TABLE(?: ONLY)?) public\."((?:[^"]|"")+)"\s', statement)
+        if not match:
+            index = re.match(r'CREATE (?:UNIQUE )?INDEX "(?:[^"]|"")+" ON public\."((?:[^"]|"")+)"\s', statement)
+            if index:
+                definitions.append((index.group(1).replace('""', '"'), statement))
+                continue
         if not match:
             raise SchemaInitializationError("Unsupported authoritative DDL block: " + statement.splitlines()[0])
         table = match.group(2).replace('""', '"')

@@ -45,6 +45,10 @@ class ActivityIntegrationTest {
                 Files.writeString(dir.resolve("run.json"), "{\"id\":\"" + id + "\",\"filename\":\"artwork.json\",\"mode\":\"input\",\"asset\":\"artwork\",\"status\":\"FAILED\",\"startedBy\":\"reviewer\",\"startedAt\":\"2026-12-23T15:00:00Z\",\"stages\":" + stages + ",\"logs\":[]}");
                 Files.writeString(dir.resolve("input/artwork.json"), "[{\"ID\":\"one\",\"title\":\"original\",\"asset_type\":\"Artwork\"}]");
                 if (id.equals("RUN-SEED")) {
+                    var seed = (com.fasterxml.jackson.databind.node.ObjectNode) new ObjectMapper().readTree(dir.resolve("run.json").toFile());
+                    seed.put("mode", "check");
+                    seed.withArray("stages").insertObject(2).put("id", "push").put("status", "PASSED");
+                    Files.writeString(dir.resolve("run.json"), seed.toString());
                     Files.writeString(dir.resolve("artifacts/sot_gate.json"), "{}");
                     Files.writeString(dir.resolve("artifacts/sot_report_original_issues.json"), "[{\"problematic_key\":\"title\",\"issue\":\"Missing title\",\"affected_ids\":[\"one\"]}]");
                 } else {

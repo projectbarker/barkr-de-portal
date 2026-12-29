@@ -191,7 +191,8 @@ public class QaService {
         String id = run.path("id").asText(), mode = run.path("mode").asText();
         if (!stopped(run)) return ResumePoint.unavailable("Only a failed or cancelled run can be resumed.");
         if (mode.equals("load")) return ResumePoint.unavailable("Direct loading has no finished stage to keep. Rerun it from the start; records that were already loaded are skipped.");
-        if (!Set.of("check", "input").contains(mode)) return ResumePoint.unavailable("Database QA has no finished stage to keep. Rerun it from the start.");
+        if (mode.equals("input")) return ResumePoint.unavailable("SOT-only runs validate the whole file. Rerun it from the start.");
+        if (!mode.equals("check")) return ResumePoint.unavailable("Database QA has no finished stage to keep. Rerun it from the start.");
         Map<String, String> stages = new HashMap<>();
         for (JsonNode stage : run.path("stages")) stages.put(stage.path("id").asText(), stage.path("status").asText());
         if (!Set.of("PASSED", "WARNING").contains(stages.getOrDefault("sot", ""))) return ResumePoint.unavailable("SOT validation did not complete. Select 'Rerun from start' to try again.");
@@ -445,7 +446,7 @@ public class QaService {
      *     pass recorded when the file was sent, and only for the same bytes). A file from Pending is moved
      *     ({@code fromPending}): added to Final_Dataset, then removed from Pending. The offer stays until both are done,
      *     so a move whose removal failed can be finished ({@code finalUri} names the copy already made).</li>
-     * <li>Pending: a SOT &amp; JSON QA or Full pipeline run whose SOT passed (warnings allowed, the same gate as loading)
+     * <li>Pending: a SOT only or Full pipeline run whose SOT passed (warnings allowed, the same gate as loading)
      *     but that did not load every record.</li>
      * </ul>
      * A file goes to one asset type's folder, so it must hold one asset type. Null when the run is not one that could be
@@ -527,7 +528,7 @@ public class QaService {
             // Only an unfinished move goes on after a copy was made.
             if (already != null && !moving) throw error(HttpStatus.CONFLICT, "This file is already in " + already.path("uri").asText() + ".");
             if (offer == null || !offer.path("target").asText().equals(folder)) throw error(HttpStatus.CONFLICT, folder.equals(SourceBucket.PENDING)
-                    ? "Only a finished SOT & JSON QA or Full pipeline run whose SOT validation passed, and that did not load every record, can send its file to Pending."
+                    ? "Only a finished SOT only or Full pipeline run whose SOT validation passed, and that did not load every record, can send its file to Pending."
                     : "Only a run that loaded every record of a file whose SOT validation passed can send it to Final_Dataset.");
             if (!offer.path("available").asBoolean()) throw error(HttpStatus.CONFLICT, offer.path("reason").asText());
             input = retainedInput(id);
@@ -841,8 +842,8 @@ public class QaService {
         stages.addObject().put("id", "validation").put("label", mode.equals("database") ? "Source configuration" : "JSON file validation").put("status", "PENDING");
         if (!Set.of("load", "database").contains(mode)) stages.addObject().put("id", "sot").put("label", "SOT validation").put("status", "PENDING");
         if (Set.of("load", "check").contains(mode)) stages.addObject().put("id", "push").put("label", "Pushing data to DB").put("status", "PENDING");
-        else stages.addObject().put("id", "connection").put("label", "Database connection").put("status", "PENDING");
-        if (!mode.equals("load")) stages.addObject().put("id", "qa").put("label", mode.equals("input") ? "Automated JSON QA" : "Automated Database QA").put("status", "PENDING");
+        else if (mode.equals("database")) stages.addObject().put("id", "connection").put("label", "Database connection").put("status", "PENDING");
+        if (Set.of("check", "database").contains(mode)) stages.addObject().put("id", "qa").put("label", "Automated Database QA").put("status", "PENDING");
         stages.addObject().put("id", "reports").put("label", "CSV report generation").put("status", "PENDING");
         run.putArray("logs");
         if (input != null && Set.of("input", "check").contains(mode)) carrySentDecisions(run, dir);

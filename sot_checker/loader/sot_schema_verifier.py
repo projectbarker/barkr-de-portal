@@ -24,6 +24,7 @@ if __package__:
         DatabaseSchema,
         load_database_schema,
         validate_database_record,
+        allows_missing_text,
     )
 else:  # Preserve direct execution: python loader/sot_schema_verifier.py
     from json_stream import InvalidRoot, iter_json_records
@@ -32,6 +33,7 @@ else:  # Preserve direct execution: python loader/sot_schema_verifier.py
         DatabaseSchema,
         load_database_schema,
         validate_database_record,
+        allows_missing_text,
     )
 
 
@@ -39,6 +41,15 @@ GUIDELINES_DIR = Path(__file__).resolve().parent.parent / "SOT_Guidelines"
 DATABASE_SCHEMA_PATH = GUIDELINES_DIR / "barkr-unified-db-dev.sql"
 _DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _NESTED_KEY_PATTERN = re.compile(r"^([^\[\]]+)\[([^\[\]]+)\]$")
+
+# Values the SOT datatype allows as null but that QA must review (user decision, 2026-12-29). The finding
+# blocks loading like any SOT error until QA enters the verified value in QA Review or accepts it (Ignore).
+REVIEW_WHEN_NULL = {
+    ("memorabilia", "year_of_issuance"): (
+        "Review required: year_of_issuance is null, so the year of issuance is missing. "
+        "Enter the verified year, or Ignore this finding to load the record with an empty year."
+    ),
+}
 
 
 class _TrackedDict(dict):
@@ -295,7 +306,10 @@ def _validate_field_value(
     affected_id: Any,
     context: str = "",
     source_rule: Optional[dict] = None,
+    missing_text_allowed: bool = False,
 ) -> list[dict[str, Any]]:
+    if missing_text_allowed and (value is None or value == "N/A"):
+        return []
     issues: list[dict[str, Any]] = []
     allowed_values = _restriction_values(field.restriction)
     allow_null = allowed_values is not None and None in allowed_values
@@ -538,7 +552,13 @@ def _validate_record(
         source_rule = source_decision(source_policy, schema.asset_type, value) if key == "source_name" and source_policy is not None else None
         if source_rule is not None:
             source_rule["allowed_values"] = allowed_source_values(source_policy, schema.asset_type)
-        issues.extend(_validate_field_value(field, value, affected_id, source_rule=source_rule))
+        issues.extend(_validate_field_value(
+            field, value, affected_id, source_rule=source_rule,
+            missing_text_allowed=allows_missing_text(database_schema, schema.asset_type, field.report_key, field.data_type),
+        ))
+        review = REVIEW_WHEN_NULL.get((schema.asset_type.casefold(), key))
+        if review is not None and value is None:
+            issues.append(_issue(key, review, affected_id))
 
         nested_fields = schema.children.get(key)
         if not nested_fields or not isinstance(value, list):
@@ -566,6 +586,9 @@ def _validate_record(
                             item[nested_field.key],
                             affected_id,
                             context=f"In list item {item_index}.",
+                            missing_text_allowed=allows_missing_text(
+                                database_schema, schema.asset_type, nested_field.report_key, nested_field.data_type,
+                            ),
                         )
                     )
 

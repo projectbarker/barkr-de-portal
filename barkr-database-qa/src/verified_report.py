@@ -125,6 +125,11 @@ def _format_check(row: dict[str, Any], source_record: dict[str, Any], source_fil
     if source_value is None:
         source_value = _source_value(source_record, row.get("field"))
     check["json_source"] = source_value
+    evidence = row.get('source_evidence') or {}
+    if evidence.get('storage_transformation'):
+        check['storage_conversion'] = {key: evidence[key] for key in
+                                       ('source_value_missing', 'loading_policy', 'storage_transformation', 'normalized_expected_value')
+                                       if key in evidence}
     status = str(row.get("status") or "UNKNOWN")
     check["status"] = status
     if row.get("mapping_status") not in (None, "NOT_APPLICABLE"):
