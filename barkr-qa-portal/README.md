@@ -234,6 +234,12 @@ Both completed passes and failures can be reused. A reused failure still blocks 
 
 `artifacts/sot_reuse.json` stores a small manifest referencing the existing final evidence and CSVs with checksums. There is no second persistent cache copy of the large findings. Reuse verifies and streams artifacts into the new run without deserializing large failure arrays; missing, changed, incomplete or corrupt artifacts fall back to fresh validation. Interrupted/cancelled runs are not candidates. Only validations produced with this manifest participate: older runs without it validate normally once. Fingerprint checks and report copying still require I/O, so reuse is not instantaneous and no fixed speed-up is promised.
 
+SOT-only cached passes restore review coverage and accepted findings from the
+verified complete report, because the compact checkpoint omits those arrays.
+Large arrays stream through temporary working files, which are removed after the
+new evidence and reports finish. Missing or inconsistent review coverage causes
+fresh validation rather than a partial pass or a report-generation crash.
+
 ## Upload and execution progress
 
 Upload percentage, bytes sent, current stage, record counts, status messages and known-total progress bars remain visible. On Run Details the stage list is the progress view: the running stage has a spinner and, when its step reports them, a record count and a progress bar for a known total. A notice above the stage list appears only while the worker is starting, finishing, quiet for more than 30 seconds, or not confirmed (status delayed or the connection interrupted). Elapsed timers, last-progress-update ages and per-stage timers are not displayed during active upload or execution. Completed executions keep their duration in the heading.

@@ -83,6 +83,111 @@ class JsonRows(Rows):
                 yield from iter_json_records(handle)
 
 
+def iter_report_arrays(handle, names, *, seen=None, chunk_size=65536):
+    """Read selected top-level arrays from a verified SOT report with bounded memory.
+
+    Other report values are skipped without decoding whole arrays/objects. Array
+    members use the existing strict streaming decoder. This consumes the whole
+    report, so missing fields and trailing content remain detectable by callers.
+    """
+    seen = set() if seen is None else seen
+    buffer, position = '', 0
+
+    def peek():
+        nonlocal buffer, position
+        if position == len(buffer):
+            buffer, position = handle.read(chunk_size), 0
+        return buffer[position:position + 1]
+
+    def take():
+        nonlocal position
+        char = peek()
+        if char:
+            position += 1
+        return char
+
+    def whitespace():
+        while peek() and peek() in ' \t\r\n':
+            take()
+
+    def expect(char):
+        whitespace()
+        if take() != char:
+            raise ValueError(f'Invalid SOT report: expected {char!r}')
+
+    class ValueReader:
+        """Expose exactly one JSON value as a stream, leaving its delimiter unread."""
+        def __init__(self):
+            whitespace()
+            self.first = peek()
+            if not self.first or self.first not in '[{"tfn-0123456789':
+                raise ValueError('Invalid SOT report value')
+            self.depth, self.quoted, self.escaped, self.done = 0, False, False, False
+            self.primitive = self.first not in '[{"'
+
+        def read(self, size=65536):
+            chars = []
+            while not self.done and len(chars) < size:
+                char = peek()
+                if self.primitive and (not char or char in ',}] \t\r\n'):
+                    self.done = True
+                    break
+                if not char:
+                    raise ValueError('Incomplete SOT report value')
+                take()
+                chars.append(char)
+                if self.quoted:
+                    if self.escaped:
+                        self.escaped = False
+                    elif char == '\\':
+                        self.escaped = True
+                    elif char == '"':
+                        self.quoted = False
+                        self.done = self.depth == 0
+                elif char == '"':
+                    self.quoted = True
+                elif char in '[{':
+                    self.depth += 1
+                elif char in ']}':
+                    self.depth -= 1
+                    self.done = self.depth == 0
+            return ''.join(chars)
+
+    expect('{')
+    whitespace()
+    if peek() != '}':
+        while True:
+            key_reader = ValueReader()
+            if key_reader.first != '"':
+                raise ValueError('Invalid SOT report key')
+            key_text = key_reader.read(4097)
+            if not key_reader.done:
+                raise ValueError('SOT report key is too long')
+            key = json.loads(key_text)
+            expect(':')
+            value = ValueReader()
+            if key in names:
+                if key in seen or value.first != '[':
+                    raise ValueError(f'Invalid SOT report array: {key}')
+                seen.add(key)
+                for row in iter_json_records(value, chunk_size=chunk_size):
+                    yield key, row
+            else:
+                while value.read(chunk_size):
+                    pass
+            whitespace()
+            delimiter = take()
+            if delimiter == '}':
+                break
+            if delimiter != ',':
+                raise ValueError('Invalid SOT report object delimiter')
+    else:
+        take()
+    whitespace()
+    if peek():
+        raise ValueError('Unexpected trailing SOT report content')
+
+
 class RowWriter:
     """Keep small reports API-compatible; spill growing arrays after 128 rows."""
     def __init__(self, folder, name, *, threshold=128):
