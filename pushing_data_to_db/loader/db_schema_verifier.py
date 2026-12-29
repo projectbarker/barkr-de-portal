@@ -81,7 +81,8 @@ _ASSET_TABLES = {
     ),
     "card": (
         "CardAutograph", "CardEvent", "CardFeatures", "CardGrading",
-        "CardManufacturer", "CardPlayer", "LeagueTeam", "Sport",
+        "CardManufacturer", "CardPlayer", "CardLeagueTeam", "Sport",
+        "CardFeaturesPlayer", "CardFeaturesLeagueTeam",
     ),
     "gpu": ("GPUFeatures", "GPUManufacturer", "GPUModel", "GPUName", "GPUSystem"),
     "jet": ("JetCountry", "JetEngine", "JetFeatures", "JetMakeModel", "JetType", "JetUsage", "VREFRating"),
@@ -230,6 +231,23 @@ def _targets_for_field(
         for table in table_scope
         if column_name in schema.tables[table]
     )
+
+
+def allows_missing_text(
+    schema: DatabaseSchema, asset_type: str, report_key: str, json_datatype: str,
+) -> bool:
+    """Accept null/N/A for declared text on every asset type, never for typed columns.
+
+    The portal loaders store "N/A" for missing required text and keep SQL NULL for nullable text.
+    """
+    if report_key == "asset_type":
+        return False
+    if json_datatype.strip().casefold() not in {
+        "string", "string (options)", "string or null", "string or list of strings",
+    }:
+        return False
+    targets = _targets_for_field(schema, asset_type, report_key)
+    return bool(targets) and all(column.data_type in {"character varying", "text"} for column in targets)
 
 
 def _is_missing(value: Any) -> bool:
@@ -437,6 +455,13 @@ def validate_database_record(
             continue
 
         for column in _targets_for_field(schema, asset_type, key):
-            issues.extend(_validate_value(asset_type, key, value, column))
+            if asset_type.casefold() == "card" and key in {"player", "team"} and isinstance(value, list):
+                # Each source element is stored in its own lookup/link row.
+                # Keep type and varchar checks for every value, including later items.
+                for index, element in enumerate(value):
+                    issues.extend((field, f"{message} In list item {index}.")
+                                  for field, message in _validate_value(asset_type, key, element, column))
+            else:
+                issues.extend(_validate_value(asset_type, key, value, column))
 
     return issues

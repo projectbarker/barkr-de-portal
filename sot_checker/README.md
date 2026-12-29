@@ -1,8 +1,35 @@
 # SOT checker
 
-The portal's default Full pipeline mode runs SOT, database loading, and database QA. SOT & JSON QA mode runs SOT and local validation. Only explicit Load only mode bypasses these checks. This document also describes the corresponding CLI workflow.
+The portal's default Full pipeline mode runs SOT, database loading, and database QA. SOT only mode validates the entire JSON against SOT rules, produces reports, and never connects to the database or runs local JSON QA. Database QA is a separate workflow for existing stored records. Only explicit Load only mode bypasses these checks. This document also describes the corresponding CLI workflow.
 
 The active SOT gate now calls the supplied original `loader.verify_sot_json` implementation. It reads the eight original asset CSVs and SQL schema in `SOT_Guidelines/`, then passes successful files to the existing automated QA engine.
+
+The SQL reference keeps the configured filename `barkr-unified-db-dev.sql` and
+contains the supplied `Database_Updated_barkr-unified-db-v2.sql` schema. Its columns
+were verified against the staging catalog using a read-only connection on
+2026-12-29. It includes Card's ordered player/team links, nullable Memorabilia
+year, and the supplied nullable Watch flags. Changing this reference never
+executes DDL against the configured database.
+
+For every asset type, the user-approved missing-string policy (Card and
+Memorabilia 2026-12-29, extended to Artwork, Watch, Jewelry, Car, Jet and GPU the
+same day) allows JSON `null` or the literal `"N/A"` for declared text fields stored
+in text columns, including text option fields, `source_name`, `data_source` and
+scalar player/team values. It applies in both verifier copies and the downstream
+JSON QA engine. Text that is stored as a typed value stays strict: Artwork's
+yes/no `signed`/`dated`/`titled` flags (booleans) and Car's `year_of_manufacture`
+(an integer).
+
+One null is flagged for review instead (user decision, 2026-12-29): a Memorabilia
+record whose `year_of_issuance` is null gets the SOT finding "Missing value needs QA
+review" (`REVIEW_WHEN_NULL` in both verifier copies). Like any SOT error it blocks
+loading until QA either enters the verified year in QA Review or Ignores the
+finding; an ignored record loads with an empty year, which the database accepts
+only after the Card/Memorabilia v2 migration. Card's null year stays optional. Keys and their order remain required;
+supplied non-missing values retain their validation. UUIDs, asset routing, dates,
+numeric values, booleans and non-string list members retain their existing rules.
+The source files are never rewritten, and loaders retain their documented storage
+policies.
 
 ```text
 sot_checker/
@@ -18,7 +45,7 @@ sot_checker/
 
 The dispatcher and eight asset database loaders live in [../pushing_data_to_db/](../pushing_data_to_db/README.md). This folder retains offline SOT validation and its supporting guidelines.
 
-The supplied files were copied from Downloads. Integration changes correct `sot_schema_verifier.DATABASE_SCHEMA_PATH` and apply the user-approved source lists in `SOT_Guidelines/source_name_policy.json`. This JSON overrides only the `source_name` options for Artwork, Jewelry, Card, Car, Memorabilia, Watch, and Jet. GPU retains its CSV source options. The Artwork CSV also accepts strings or null for edition and provenance, as requested. Other CSV rules and the SQL schema remain unchanged. Python uses the `.py` sources. The prior engine-JSON-based checker is archived in `reference/` and is no longer active.
+The supplied files were copied from Downloads. Integration changes correct `sot_schema_verifier.DATABASE_SCHEMA_PATH` and apply the user-approved source lists in `SOT_Guidelines/source_name_policy.json`. This JSON overrides only the `source_name` options for Artwork, Jewelry, Card, Car, Memorabilia, Watch, and Jet. GPU retains its CSV source options. The Artwork CSV also accepts strings or null for edition and provenance, as requested. The SQL reference now includes the supplied Card/Memorabilia v2 loader changes: ordered Card player/team links, `CardLeagueTeam`, and nullable Memorabilia `year_of_issuance`. Card lists retain per-element type and varchar checks. The supplied Card and Memorabilia CSVs already matched the repository and remain unchanged. Existing databases require the explicit [migration](../barkr-database-qa/sql/migrations/README.md). Python uses the `.py` sources. The prior engine-JSON-based checker is archived in `reference/` and is no longer active.
 
 From the workspace root:
 
@@ -49,7 +76,7 @@ For a local check without connecting to PostgreSQL:
 
 ```powershell
 python sot_checker/confirm_sot_json.py --input sot_checker/examples/watch_valid.json --check-only
-# Or run local JSON QA automatically after SOT passes:
+# Or use the SOT-only portal workflow (no database access):
 python sot_checker/confirm_sot_json.py --input sot_checker/examples/watch_valid.json --qa-mode input
 ```
 

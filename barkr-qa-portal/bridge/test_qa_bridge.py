@@ -255,7 +255,7 @@ def test_full_pipeline_preserves_selected_source_indices_after_asset_filtering(t
     assert source.read_bytes() == original
 
 
-def test_local_qa_uses_only_selected_rows_after_validating_the_complete_file(tmp_path, monkeypatch):
+def test_sot_only_validates_whole_file_without_json_qa_or_database(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT))
     monkeypatch.syspath_prepend(str(ROOT / "barkr-database-qa"))
     monkeypatch.chdir(tmp_path)
@@ -271,14 +271,15 @@ def test_local_qa_uses_only_selected_rows_after_validating_the_complete_file(tmp
     monkeypatch.setattr(bridge, "emit", lambda kind, **event: events.append({"type": kind, **event}))
     original_qa = file_qa_engine.run_file_qa
     def inspect(source, rules):
-        checked.extend(r["id"] for table in source.tables.values() for r in table.records)
-        return original_qa(source, rules)
+        pytest.fail("SOT-only workflow executed local JSON QA")
     monkeypatch.setattr(file_qa_engine, "run_file_qa", inspect)
     monkeypatch.setattr(database, "connect", lambda *a: pytest.fail("Local QA opened a database connection"))
     bridge.run(SimpleNamespace(project=str(ROOT / "barkr-database-qa"), output=str(tmp_path / "reports"), file=str(source),
         asset="watch", mode="input", limit=None, balanced=False, run_id="SELECTED-LOCAL", listing_rows_file=str(selection)))
-    assert checked == [data[2]["ID"]]
-    assert events[-1]["counts"]["records"] == 1
+    assert checked == []
+    assert events[-1]["counts"]["records"] == 3
+    assert not any(e.get("name") in {"qa", "push", "connection"} for e in events)
+    assert json.loads((tmp_path / "reports/evidence.json").read_text())["validators"] == ["sot"]
     assert json.loads((tmp_path / "reports/sot_report.json").read_text())["records"] == 3
     assert [e["counts"] for e in events if e["type"] == "assets"] == [{"watch": 3}], "Asset types describe the whole file, not the selection"
 
@@ -336,7 +337,7 @@ def stopped_after_sot(tmp_path, monkeypatch, mode, name):
     return bridge, args, events
 
 
-@pytest.mark.parametrize("mode, resume_from", [("check", "push"), ("check", "qa"), ("input", "qa")])
+@pytest.mark.parametrize("mode, resume_from", [("check", "push"), ("check", "qa")])
 def test_resume_reuses_the_saved_sot_pass_and_continues_at_the_stopped_stage(tmp_path, monkeypatch, mode, resume_from):
     bridge, args, events = stopped_after_sot(tmp_path, monkeypatch, mode, f"qa_bridge_resume_{mode}_{resume_from}")
     output = Path(args.output)
@@ -376,7 +377,7 @@ def test_resume_refuses_a_changed_source_and_stops_offering_the_stale_sot_result
     assert not (Path(args.output) / "sot_gate.json").exists()
 
 
-@pytest.mark.parametrize("mode, resume_from", [("load", "push"), ("database", "qa"), ("input", "push")])
+@pytest.mark.parametrize("mode, resume_from", [("load", "push"), ("database", "qa"), ("input", "push"), ("input", "qa")])
 def test_only_stages_after_a_sot_pass_can_be_resumed(tmp_path, monkeypatch, mode, resume_from):
     monkeypatch.chdir(tmp_path)
     for variable in ("QA_SOURCE_MODE", "PGCONNECT_TIMEOUT", "PGOPTIONS"):

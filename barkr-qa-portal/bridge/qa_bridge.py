@@ -16,7 +16,7 @@ from time import monotonic
 
 PROTOCOL = sys.stdout
 # A stopped run may resume at these stages; each skips only a completed SOT validation.
-RESUME_POINTS = {"check": ("push", "qa"), "input": ("qa",)}
+RESUME_POINTS = {"check": ("push", "qa")}
 SOT_RESULT = "sot_gate.json"
 SOT_DETAIL_KEYS = {"issues", "ignored_issues", "original_issues", "review_records"}
 
@@ -164,7 +164,7 @@ def check_database_connection(root):
         conn.close()
 
 
-# Every mode that uses the database checks it first; SOT & JSON QA ("input") runs locally and never connects.
+# Every mode that uses the database checks it first; SOT only ("input") runs locally and never connects.
 # (mode, resume point): (when the check runs, the stages to mark if the database cannot be reached)
 DATABASE_CHECKS = {
     ("check", None): ("before SOT validation", (
@@ -392,8 +392,9 @@ def publish_sot_reuse(args, output, input_path, fingerprint, report, *, copied=N
 def finish_reused_sot_failure(args, output, input_path, started, fingerprint, reused):
     counts = {"passed": 0, **reused["counts"]}
     stage("sot", "FAILED", f"Reused matching SOT validation; {counts['failed']} SOT findings; automated QA blocked")
-    stage("push" if args.mode == "check" else "connection", "SKIPPED", "SOT validation failed")
-    stage("qa", "SKIPPED", "SOT validation failed")
+    if args.mode == "check":
+        stage("push", "SKIPPED", "SOT validation failed")
+        stage("qa", "SKIPPED", "SOT validation failed")
     stage("reports", "RUNNING", "Preparing this run's reports from verified SOT evidence")
     summary = {"run_id": args.run_id, "json_filename": input_path.name, "mode": args.mode, "asset_type": args.asset,
                "start_time": started, "end_time": datetime.now(timezone.utc).isoformat(), "status": "FAILED", **counts}
@@ -473,15 +474,16 @@ def sot_gate(args, root, output, input_path, started):
         copied = {name: digest for name, digest in reused["files"].items() if name != SOT_RESULT} if reused else None
         publish_sot_reuse(args, output, input_path, fingerprint, report, copied=copied)
         warning_count = report["warning_count"]
-        next_stage = "database loading" if args.mode == "check" else "automated JSON QA"
+        next_stage = "database loading" if args.mode == "check" else "SOT reports"
         accepted = f"QA accepted {len(report.get('ignored_columns', []))} ignored columns; " if report.get("ignored_count") else ""
         warning_message = f"{warning_count} warnings; " if warning_count else ""
         prefix = "Reused matching SOT validation; " if reused else ""
         stage("sot", "WARNING" if warning_count else "PASSED", f"{prefix}{report['records']} records; {accepted}no active SOT failures; {report.get('ignored_count', 0)} accepted findings; {warning_message}starting {next_stage}")
         return report
     stage("sot", "FAILED", f"{len(rows)} SOT findings; automated QA blocked")
-    stage("push" if args.mode == "check" else "connection", "SKIPPED", "SOT validation failed")
-    stage("qa", "SKIPPED", "SOT validation failed")
+    if args.mode == "check":
+        stage("push", "SKIPPED", "SOT validation failed")
+        stage("qa", "SKIPPED", "SOT validation failed")
     stage("reports", "RUNNING", "Writing SOT failure evidence")
     counts = {"records": report["records"], "checks": report["checks"], "passed": 0, "failed": len(rows), "warnings": report["warning_count"], "ignored": report.get("ignored_count", 0)}
     summary = {"status": "FAIL", "checks_executed": report["checks"], "validator_errors": []}
@@ -559,36 +561,17 @@ def run(args):
             # The portal files a file that passed SOT under its asset type's Pending folder, so it needs the whole file's types.
             emit("assets", counts=file_asset_counts(streamed_records(input_path), args.asset))
     if args.mode == "input":
-        if input_path is None:
-            raise ValueError("Select or upload a JSON file.")
-        from src.file_source import load_json_file
-        data = load_json_file(input_path)
-        # The portal files a file that passed SOT under its asset type's Pending folder, so it needs the whole file's types.
-        emit("assets", counts=file_asset_counts((record for table in data.tables.values() for record in table.records), args.asset))
-        source = filter_source(data, args.asset, args.limit, listing_rows)
-        records_total = sum(t.row_count for t in source.schema.values())
+        # SOT is always whole-file. No local JSON validators, loader or DB calls.
+        records_total = sot_report["records"]
+        emit("assets", counts=file_asset_counts(streamed_records(input_path), "all"))
         emit("counts", records=records_total)
-        stage("validation", "PASSED", f"{records_total} records selected")
-        stage("connection", "SKIPPED", "Input JSON QA runs locally")
-        stage("qa", "RUNNING", "Executing configured file validators")
-        from src.file_qa_engine import run_file_qa
-        from src.qa_engine import build_summary
-        execution = run_file_qa(source, rules)
-        summary = build_summary(execution, rules)
-        if execution.validator_errors or execution.checks_executed == 0:
-            summary["status"] = "FAIL"
-        rows = [issue.to_dict() for issue in execution.issues]
-        counts = {"records": records_total, "checks": summary["checks_executed"], "passed": summary["passed"], "failed": summary["failed"], "warnings": summary["warnings"]}
-        result = "FAILED" if summary["status"] in {"FAIL", "CRITICAL"} else "WARNING" if summary["status"] == "WARNING" else "PASSED"
-        for error in execution.validator_errors:
-            emit("log", message=f"Validator error: {error}")
-        stage("qa", result, f"{counts['checks']} checks; {counts['failed']} findings")
-        stage("reports", "RUNNING", "Writing findings, evidence and run summary")
-        fields = ["qa_run_id", "table_name", "record_id", "column_name", "rule_id", "rule_name", "category", "severity", "status", "actual_value", "expected_value", "message"]
-        write_csv(output / "qa_findings.csv", rows, fields)
-        from review_tools import file_check_records
-        evidence = {"summary": summary, "issues": rows, "validators": execution.validators_run, "rules_sha256": digest,
-                    "review_records": file_check_records(source, execution, rules)}
+        counts = {"records": records_total, "checks": sot_report["checks"],
+                  "passed": sot_report["checks"], "failed": 0, "warnings": 0}
+        result = "PASSED"
+        summary = {"status": "PASS", "checks_executed": sot_report["checks"], "validator_errors": []}
+        evidence = {"summary": summary, "issues": sot_report["issues"] + sot_report.get("ignored_issues", []),
+                    "validators": ["sot"], "rules_sha256": digest, "review_records": sot_report["review_records"]}
+        stage("reports", "RUNNING", "Writing SOT evidence and CSV reports")
     else:
         from src.input_validator import InputBatch, load_and_validate_input_file
         from src.db_pipeline import _normalize_check_cloud_record

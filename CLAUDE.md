@@ -95,6 +95,7 @@ Written for this repo (`.claude/skills/`):
 | `testing` | Every test suite, PostgreSQL test setup, what CI runs |
 | `verify` | Running the portal locally and driving it in a browser |
 | `spring-backend` | Backend structure, security, the Python process bridge, file stores |
+| `asana-board` | Updating the team's Asana board as work starts, ships, finishes or gets blocked |
 
 Vendored from official sources, unedited (provenance and how they apply: `.claude/skills/THIRD_PARTY.md`): `angular-developer`, `compute-vm-creation`, `compute-log-troubleshooting`, `cloud-sql-basics`, `google-cloud-storage-fuse`, `google-cloud-storage-basics`, `cloud-logging-query-generation`, `supabase-postgres-best-practices`, `webapp-testing`. Where they disagree with this repo, this repo wins.
 
@@ -104,3 +105,7 @@ Vendored from official sources, unedited (provenance and how they apply: `.claud
 - QA engine, per-asset schema paths, CLI: [barkr-database-qa/README.md](barkr-database-qa/README.md)
 - SOT gate and reports: [sot_checker/README.md](sot_checker/README.md); loading stage: [pushing_data_to_db/README.md](pushing_data_to_db/README.md)
 - Database schema: `barkr-database-qa/sql/schema.sql` (same as `verified-barkr-database.sql`)
+
+## Asana board
+
+The team tracks its work on one Asana board (project Full-Stack Development). When work in this repo starts, is pushed or released, is finished, waits on someone or gets blocked, update its task in the same turn and say in your reply what changed there. The `asana-board` skill ([.claude/skills/asana-board/SKILL.md](.claude/skills/asana-board/SKILL.md)) has the lanes, fields and wording.

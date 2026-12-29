@@ -3,17 +3,17 @@
     "Artwork.xlsx",
     "Watch.xlsx",
     "Jewelry (1).xlsx",
-    "card.xlsx",
+    "DM-QA SOT Features of All Assets  - Card.csv",
     "jet.xlsx",
-    "Memorabilia.xlsx"
+    "DM-QA SOT Features of All Assets  - Memorabilia.csv"
   ],
   "process_workbooks": [
     "ARTWORK PROCESS.xlsx",
     "Watch (1).xlsx",
     "Jewelry_process.xlsx",
-    "card process.xlsx",
+    "Card.xlsx",
     "jet process.xlsx",
-    "Memorabili_process.xlsx",
+    "Memorobila.xlsx",
     "carprocess.xlsx",
     "GPU.xlsx",
     "GPU (1).xlsx"
@@ -22,7 +22,9 @@
     "jewelry.json",
     "watch.json",
     "car.json",
-    "gpu.json"
+    "gpu.json",
+    "card.json",
+    "memorabilia.json"
   ],
   "asset_rule_files": [
     "artwork.json",

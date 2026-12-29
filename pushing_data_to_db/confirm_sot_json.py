@@ -22,7 +22,7 @@ def main(argv=None):
     parser.add_argument("--project", type=Path, default=DEFAULT_PROJECT, help="Existing QA engine folder")
     parser.add_argument("--database-schema", type=Path, help="pg_dump schema SQL; defaults to SOT_Guidelines/barkr-unified-db-dev.sql")
     parser.add_argument("--check-only", action="store_true", help="Generate the SOT report without starting QA")
-    parser.add_argument("--qa-mode", choices=("input", "check"), default="check", help="On PASS: check pushes JSON to PostgreSQL then runs DB QA; input runs local JSON QA")
+    parser.add_argument("--qa-mode", choices=("input", "check"), default="check", help="On PASS: check pushes JSON to PostgreSQL then runs DB QA; input performs SOT validation only, without database access")
     parser.add_argument("--qa-output", type=Path, help="QA report folder")
     args = parser.parse_args(argv)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")

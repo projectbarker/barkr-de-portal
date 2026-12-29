@@ -176,13 +176,12 @@ def test_reviewed_sot_report_allows_loading_then_database_qa_only_when_accepted(
     assert source.read_bytes() == original
 
 
-@pytest.mark.parametrize("qa_status, expected", [("PASS", "PASSED"), ("WARNING", "WARNING"), ("FAIL", "FAILED")])
-def test_accepted_findings_keep_the_independent_qa_result_and_remain_recorded_as_ignored(tmp_path, bridge, monkeypatch, qa_status, expected):
+def test_sot_only_keeps_accepted_findings_without_running_local_json_qa(tmp_path, bridge, monkeypatch):
     args, source, output, snapshot, native = fixture(tmp_path, bridge)
     from src import file_qa_engine, qa_engine
     import review_tools
-    monkeypatch.setattr(file_qa_engine, "run_file_qa", lambda *args: SimpleNamespace(validator_errors=[], checks_executed=1, issues=[], validators_run=[]))
-    monkeypatch.setattr(qa_engine, "build_summary", lambda *args: dict(status=qa_status, checks_executed=1, passed=int(qa_status == "PASS"), failed=int(qa_status == "FAIL"), warnings=int(qa_status == "WARNING")))
+    monkeypatch.setattr(file_qa_engine, "run_file_qa", lambda *args: pytest.fail("SOT only executed local JSON QA"))
+    monkeypatch.setattr(qa_engine, "build_summary", lambda *args: pytest.fail("SOT only built a JSON QA result"))
     monkeypatch.setattr(review_tools, "file_check_records", lambda *args: [])
     args.project = str(ROOT / "barkr-database-qa")
     args.output = str(output)
@@ -193,11 +192,11 @@ def test_accepted_findings_keep_the_independent_qa_result_and_remain_recorded_as
     for name in ("QA_SOURCE_MODE", "PGCONNECT_TIMEOUT", "PGOPTIONS"):
         monkeypatch.setenv(name, "")
     bridge.run(args)
-    assert bridge.events[-1]["status"] == expected
-    assert bridge.events[-1]["counts"]["failed"] == int(qa_status == "FAIL")
-    assert bridge.events[-1]["counts"]["warnings"] == int(qa_status == "WARNING")
+    assert bridge.events[-1]["status"] == "PASSED"
+    assert bridge.events[-1]["counts"]["failed"] == 0
+    assert bridge.events[-1]["counts"]["warnings"] == 0
     assert bridge.events[-1]["counts"]["ignored"] == 1
-    assert any(event.get("name") == "qa" and event.get("status") == "RUNNING" for event in bridge.events)
+    assert not any(event.get("name") in {"qa", "push", "connection"} for event in bridge.events)
     import csv
     rows = list(csv.DictReader((output / "detailed_report.csv").open(encoding="utf-8-sig")))
     assert any(row["status"] == "IGNORED" and row["stage"] == "SOT" for row in rows)
@@ -286,7 +285,7 @@ def test_large_mixed_ignored_and_active_findings_keep_complete_failure_evidence(
     assert not list(output.glob(".sot-rows-*"))
 
 
-@pytest.mark.parametrize("outcome", ["complete", "qa-error", "report-error"])
+@pytest.mark.parametrize("outcome", ["complete", "evidence-error", "report-error"])
 def test_working_files_are_cleaned_only_after_pipeline_reports_finish(tmp_path, bridge, monkeypatch, outcome):
     import csv
     from src import file_qa_engine, qa_engine
@@ -303,7 +302,7 @@ def test_working_files_are_cleaned_only_after_pipeline_reports_finish(tmp_path, 
 
     def check(*values):
         assert list(output.glob(".sot-rows-*")), "Working files removed before downstream QA"
-        if outcome == "qa-error":
+        if outcome == "evidence-error":
             raise OSError("fixture QA stopped")
         return execution
 
@@ -311,6 +310,14 @@ def test_working_files_are_cleaned_only_after_pipeline_reports_finish(tmp_path, 
     monkeypatch.setattr(qa_engine, "build_summary", lambda *values: dict(status="PASS", checks_executed=1, passed=1, failed=0, warnings=0))
     monkeypatch.setattr(review_tools, "file_check_records", lambda *values: [])
     finalize = pipeline_reports.consolidate_reports
+    if outcome == "evidence-error":
+        import sot_checker.streaming as streaming
+        write_json = streaming.write_json
+        def interrupted_evidence(path, payload):
+            if Path(path).name == "evidence.json":
+                raise OSError("fixture evidence stopped")
+            return write_json(path, payload)
+        monkeypatch.setattr(streaming, "write_json", interrupted_evidence)
     if outcome == "report-error":
         def interrupted(*values):
             raise OSError("fixture report interrupted")
@@ -321,7 +328,7 @@ def test_working_files_are_cleaned_only_after_pipeline_reports_finish(tmp_path, 
     for name in ("QA_SOURCE_MODE", "PGCONNECT_TIMEOUT", "PGOPTIONS"):
         monkeypatch.setenv(name, "")
 
-    if outcome == "qa-error":
+    if outcome == "evidence-error":
         # main() must publish the execution failure before cleaning SOT files.
         monkeypatch.setattr(bridge.sys, "argv", [str(bridge.__file__), "--project", args.project,
             "--output", args.output, "--file", args.file, "--mode", "input", "--asset", "watch",

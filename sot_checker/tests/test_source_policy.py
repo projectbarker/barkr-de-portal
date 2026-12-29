@@ -72,12 +72,22 @@ def test_native_verifier_accepts_user_sources_for_each_asset(tmp_path, asset, na
     assert not [i for i in issues if i['problematic_key'] == 'source_name'], issues
 
 
-@pytest.mark.parametrize(('asset', 'name'), [('Watch', 'Mecum'), ('Artwork', 'Goldin'), ('Car', 'Hindman'), ('Card', 'Bonhams'), ('Jet', 'Phillips'), ('Watch', 'Unlisted_Auction'), ('Watch', None), ('Watch', 123)])
+@pytest.mark.parametrize(('asset', 'name'), [('Watch', 'Mecum'), ('Artwork', 'Goldin'), ('Car', 'Hindman'), ('Card', 'Bonhams'), ('Jet', 'Phillips'), ('Watch', 'Unlisted_Auction'), ('Watch', 123), ('Jewelry', 'n/a'), ('Memorabilia', 'NA')])
 def test_wrong_asset_unknown_and_invalid_datatype_sources_still_fail(tmp_path, asset, name):
     source = tmp_path / 'invalid_source.json'
     source.write_text(json.dumps({'asset_type': asset, 'source_name': name}))
     issues = native.verify_sot_json(source, tmp_path / 'native.json')
     assert any(i['problematic_key'] == 'source_name' for i in issues)
+
+
+@pytest.mark.parametrize('asset', ['Artwork', 'Watch', 'Jewelry', 'Car', 'Jet', 'GPU', 'Card', 'Memorabilia'])
+@pytest.mark.parametrize('name', [None, 'N/A'])
+def test_a_missing_source_name_follows_the_missing_text_policy(tmp_path, asset, name):
+    # null or exactly "N/A" means the source name is missing; the loader stores N/A. Any other name is checked.
+    source = tmp_path / 'missing_source.json'
+    source.write_text(json.dumps({'asset_type': asset, 'source_name': name}))
+    issues = native.verify_sot_json(source, tmp_path / 'native.json')
+    assert not [i for i in issues if i['problematic_key'] == 'source_name'], issues
 
 
 def test_missing_policy_fails_closed(tmp_path, monkeypatch):

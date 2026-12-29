@@ -118,3 +118,30 @@ def test_a_bad_input_file_fails_before_connecting(tmp_path, monkeypatch, asset):
     source.write_text('[{"ID": "1"}, "not a record"]', encoding="utf-8")
     with pytest.raises(module.ValidationError, match="item 1 is not a JSON object"):
         module.main(source)
+
+
+def test_card_storage_reports_missing_schema_usage_before_accessing_tables():
+    class Cursor:
+        statements = []
+        def execute(self, statement):
+            self.statements.append(statement)
+        def fetchone(self):
+            return ('example_database', 'curator', False)
+    cursor = Cursor()
+    with pytest.raises(ValueError, match='example_database.*curator.*USAGE'):
+        loader_support.card_storage(cursor)
+    assert len(cursor.statements) == 1
+    assert 'to_regclass' not in cursor.statements[0]
+
+
+@pytest.mark.parametrize('layout', [(False, True, True, False), (False, False, False, False)])
+def test_card_storage_refuses_partial_or_missing_schema(layout):
+    class Cursor:
+        def __init__(self):
+            self.rows = iter([('example_database', 'curator', True), layout])
+        def execute(self, statement):
+            assert not statement.lstrip().upper().startswith(('INSERT', 'UPDATE', 'ALTER', 'CREATE'))
+        def fetchone(self):
+            return next(self.rows)
+    with pytest.raises(ValueError, match='incomplete Card schema'):
+        loader_support.card_storage(Cursor())

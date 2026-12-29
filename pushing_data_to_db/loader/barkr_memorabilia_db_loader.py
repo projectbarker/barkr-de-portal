@@ -4,7 +4,7 @@
 Barkr Unified Asset Database Q4 loader for Memorabilia.
 
 Grounded in:
-- barkr-unified-db-dev(5).sql
+- barkr-unified-db-dev.sql with the 2026-12-28 Card/Memorabilia v2 migration
 - Q4 SOT Barkr DB Guide - Memorabilia.csv
 - the standardized Memorabilia JSON reference files supplied with this loader generation task.
 
@@ -597,7 +597,8 @@ def insert_asset_features(cur, item: Mapping[str, Any], asset_listing_id: uuid.U
             required_text(item.get("signed_by"), "signed_by"),
             authentication_id,
             required_text(item.get("certification_number"), "certification_number"),
-            parse_int(item.get("year_of_issuance"), "year_of_issuance", nullable=False),
+            # v2: nullable, as the SOT allows ("integer or null").
+            parse_int(item.get("year_of_issuance"), "year_of_issuance"),
             condition_id,
             required_text(item.get("dimensions"), "dimensions"),
             materials_id,

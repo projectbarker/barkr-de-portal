@@ -52,9 +52,9 @@ def make_issue(qa_run_id, rules, table, column, record_id, rule_id, rule_name, c
     )
 
 
-def column_rule_config(rules: dict[str, Any], table_name: str, column_name: str) -> dict[str, Any]:
+def column_rule_config(rules: dict[str, Any], table_name: str, column_name: str, *, asset_type: str | None = None) -> dict[str, Any]:
     merged: dict[str, Any] = {}
-    for config in _matching_sot_feature_configs(rules, column_name):
+    for config in _matching_sot_feature_configs(rules, column_name, asset_type=asset_type):
         merged = _merge_rule_config(merged, config)
     table_config = rules.get("table_rules", {}).get(table_name, {}).get(column_name, {})
     if isinstance(table_config, dict):
@@ -75,10 +75,12 @@ def configured_required_fields(rules: dict[str, Any], table_name: str) -> set[st
     return required
 
 
-def _matching_sot_feature_configs(rules: dict[str, Any], column_name: str) -> list[dict[str, Any]]:
+def _matching_sot_feature_configs(rules: dict[str, Any], column_name: str, *, asset_type: str | None = None) -> list[dict[str, Any]]:
     normalized = _normalize_key(column_name)
     matches = []
-    for sot_rules in rules.get("sot_feature_rules", {}).values():
+    for asset_name, sot_rules in rules.get("sot_feature_rules", {}).items():
+        if asset_type is not None and _normalize_key(sot_rules.get("asset_type") or asset_name) != _normalize_key(asset_type):
+            continue
         configs = list(sot_rules.get("mappings", []))
         configs.extend(
             dict(config, source_feature_name=feature_name)

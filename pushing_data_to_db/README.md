@@ -2,6 +2,24 @@
 
 This folder owns the database loading stage. The portal defaults to **JSON -> SOT validation -> Load DB -> Database QA -> Reports**. Explicit Load only mode skips SOT and DB QA. The complete SOT/QA sequence is also available through the CLI.
 
+The Card loader detects the connected database's layout. Existing databases with
+`LeagueTeam` and scalar `CardFeatures.player_id` / `league_team_id` load single
+players and teams without a migration. Complete v2 databases support multiple
+players and teams through ordered `CardFeaturesPlayer` and
+`CardFeaturesLeagueTeam` rows, with team tuples resolved through `CardLeagueTeam`.
+Trimmed duplicates are removed in source order. Multiple distinct values on a
+scalar schema fail clearly; source values are never discarded to fit it.
+
+Memorabilia preserves a null `year_of_issuance` when the database allows it; SOT
+first flags that null for QA review, so it loads only after QA Ignores it. The
+explicit [schema migration](../barkr-database-qa/sql/migrations/README.md) is needed
+to enable v2 Card lists or nullable Memorabilia years on older databases. It is
+never applied by a portal run. Database QA, for every asset type, recognizes the
+loader's required-text `N/A` conversion and records the missing source value and
+conversion explicitly in report evidence. Optional text still preserves SQL NULL;
+numeric/boolean values, broken references and wrong supplied values retain their
+ordinary checks. SOT validation and its Ignore decisions are unchanged.
+
 ```text
 pushing_data_to_db/
   confirm_sot_json.py        SOT -> load -> QA command-line entry point

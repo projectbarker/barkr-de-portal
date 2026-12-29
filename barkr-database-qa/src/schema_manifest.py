@@ -71,7 +71,9 @@ ASSET_TABLES = {
         "CardGrading",
         "CardManufacturer",
         "CardPlayer",
-        "LeagueTeam",
+        "CardLeagueTeam",
+        "CardFeaturesPlayer",
+        "CardFeaturesLeagueTeam",
         "Sport",
     ),
     "car": (

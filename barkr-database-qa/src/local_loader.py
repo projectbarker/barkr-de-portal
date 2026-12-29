@@ -13,6 +13,7 @@ from .artwork_loader import load_artwork
 from .jewelry_loader import load_jewelry
 from .watch_loader import load_watch
 from .car_loader import load_car
+from .collectible_loader import load_card, load_memorabilia
 from .source_selection import records_grouped_by_source
 
 
@@ -59,6 +60,11 @@ def load_batches(conn, batches: list[InputBatch], logger, progress: ProgressCall
 
 
 def _load_record(conn, record: dict[str, Any]) -> None:
+    asset = str(record.get("asset_type", "")).strip().lower()
+    if asset in {"card", "memorabilia"}:
+        with conn.cursor() as cur:
+            (load_card if asset == "card" else load_memorabilia)(cur, record)
+        return
     if str(record.get("asset_type", "")).strip().lower() == "car":
         with conn.cursor() as cur:
             load_car(cur, record)
@@ -105,24 +111,16 @@ def _load_record(conn, record: dict[str, Any]) -> None:
             # write JewelryFeatures before writing the processing branch.
             _upsert_jewelry(cur, auction_lot_id, record)
             _upsert_lot_processing(cur, json_id, auction_lot_id, record)
-        elif str(record.get("asset_type", "")).strip().lower() == "card":
-            _upsert_lot_processing(cur, json_id, auction_lot_id, record)
-            _upsert_card(cur, auction_lot_id, record)
         elif str(record.get("asset_type", "")).strip().lower() == "jet":
             # JetFeatures and LotProcessing are sibling branches anchored to
             # the same AuctionLot; LotProcessing is not a parent of JetFeatures.
             _upsert_jet(cur, auction_lot_id, record)
             _upsert_lot_processing(cur, json_id, auction_lot_id, record)
-        elif str(record.get("asset_type", "")).strip().lower() == "memorabilia":
-            # The three specialized feature tables and MemorabiliaFeatures form
-            # one branch from AuctionLot. LotProcessing is a sibling branch.
-            _upsert_memorabilia(cur, auction_lot_id, record)
-            _upsert_lot_processing(cur, json_id, auction_lot_id, record)
 
 
 def _record_existed(conn, json_id: str, asset_type: str | None = None) -> bool:
     with conn.cursor() as cur:
-        table = "AssetProcessing" if str(asset_type).strip().lower() in {"artwork", "jewelry", "watch", "car"} else "LotProcessing"
+        table = "AssetProcessing" if str(asset_type).strip().lower() in {"artwork", "jewelry", "watch", "car", "card", "memorabilia"} else "LotProcessing"
         row = _select_one(cur, f'SELECT 1 FROM public."{table}" WHERE json_id = %s', (json_id,))
         return row is not None
 
@@ -535,109 +533,6 @@ def _upsert_jewelry(cur, auction_lot_id: str, record: dict[str, Any]) -> None:
     )
 
 
-def _upsert_card(cur, auction_lot_id: str, record: dict[str, Any]) -> None:
-    player_id = _lookup_required_value(cur, '"CardPlayer"', "player_id", "player", _single_text(record.get("player")))
-    sport_id = _lookup_required_value(cur, '"Sport"', "sport_id", "sport", record.get("sport"))
-    league_team_id = _lookup_required_multi(
-        cur,
-        '"LeagueTeam"',
-        "league_team_id",
-        {"team": _single_text(record.get("team")), "league": record.get("league")},
-        "team",
-        fill_missing=True,
-    )
-    event_id = _lookup_required_value(cur, '"CardEvent"', "event_id", "event", record.get("event"))
-    manufacturer_id = _lookup_required_multi(
-        cur,
-        '"CardManufacturer"',
-        "manufacturer_id",
-        {"manufacturer": record.get("manufacturer"), "country": record.get("manufacture_country")},
-        "manufacturer",
-        fill_missing=True,
-    )
-    autograph_id = _lookup_required_multi(
-        cur,
-        '"CardAutograph"',
-        "autograph_id",
-        {"autograph_grade": record.get("autograph_grade"), "autograph_type": record.get("autograph_type")},
-        "autograph_type",
-        fill_missing=True,
-    )
-    grading_id = _lookup_required_multi(
-        cur,
-        '"CardGrading"',
-        "grading_id",
-        {
-            "company": record.get("grading_company"),
-            "score": record.get("grading_score"),
-            "description": record.get("grading_description"),
-        },
-        "company",
-        fill_missing=True,
-    )
-    card_id = _select_one(cur, 'SELECT card_id FROM "CardFeatures" WHERE auction_lot_id = %s', (auction_lot_id,))
-    card_id = card_id[0] if card_id else str(uuid.uuid4())
-    cur.execute(
-        """
-        INSERT INTO "CardFeatures" (
-            card_id, auction_lot_id, player_id, sport_id, league_team_id, event_id,
-            manufacturer_id, autograph_id, grading_id, card_name, series, card_number,
-            certification_number, serial_number, year_of_issuance, rookie_card,
-            autograph, game_memorabilia, "insert", short_print, hall_of_famer,
-            cert_of_authenticity, condition_note, special_note
-        )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (card_id) DO UPDATE SET
-            player_id = EXCLUDED.player_id,
-            sport_id = EXCLUDED.sport_id,
-            league_team_id = EXCLUDED.league_team_id,
-            event_id = EXCLUDED.event_id,
-            manufacturer_id = EXCLUDED.manufacturer_id,
-            autograph_id = EXCLUDED.autograph_id,
-            grading_id = EXCLUDED.grading_id,
-            card_name = EXCLUDED.card_name,
-            series = EXCLUDED.series,
-            card_number = EXCLUDED.card_number,
-            certification_number = EXCLUDED.certification_number,
-            serial_number = EXCLUDED.serial_number,
-            year_of_issuance = EXCLUDED.year_of_issuance,
-            rookie_card = EXCLUDED.rookie_card,
-            autograph = EXCLUDED.autograph,
-            game_memorabilia = EXCLUDED.game_memorabilia,
-            "insert" = EXCLUDED."insert",
-            short_print = EXCLUDED.short_print,
-            hall_of_famer = EXCLUDED.hall_of_famer,
-            cert_of_authenticity = EXCLUDED.cert_of_authenticity,
-            condition_note = EXCLUDED.condition_note,
-            special_note = EXCLUDED.special_note
-        """,
-        (
-            card_id,
-            auction_lot_id,
-            player_id,
-            sport_id,
-            league_team_id,
-            event_id,
-            manufacturer_id,
-            autograph_id,
-            grading_id,
-            _text(record.get("card_name")),
-            _text(record.get("series")),
-            _text(record.get("card_number")),
-            _text(record.get("certification_number")),
-            _text(record.get("serial_number")),
-            _int(record.get("year_of_issuance")),
-            _bool_or_false(record.get("rookie_card")),
-            _bool_or_false(record.get("autograph")),
-            _bool_or_false(record.get("game_memorabilia")),
-            _bool_or_false(record.get("insert")),
-            _bool_or_false(record.get("short_print")),
-            _bool_or_false(record.get("hall_of_famer")),
-            _bool_or_false(record.get("cert_of_authenticity")),
-            _text(record.get("condition_note")),
-            _text(record.get("special_note")),
-        ),
-    )
 
 
 def _lookup_optional_value(cur, table: str, id_column: str, value_column: str, value: Any) -> int | None:
@@ -662,162 +557,6 @@ def _upsert_jet(cur, auction_lot_id: str, record: dict[str, Any]) -> None:
     _upsert_jet_tail(cur, auction_lot_id, record, make_model_id)
 
 
-def _upsert_memorabilia(cur, auction_lot_id: str, record: dict[str, Any]) -> None:
-    unknown = "Unknown"
-    personality_id = _lookup_required_value(cur, '"MemorabiliaPersonality"', "personality_id", "personality", record.get("personality"))
-    authentication_id = _lookup_required_value(cur, '"MemorabiliaAuthentication"', "authentication_id", "authentication", record.get("authentication"))
-    condition_id = _lookup_required_value(cur, '"MemorabiliaCondition"', "condition_id", "condition", record.get("condition"))
-    materials_id = _lookup_required_value(cur, '"MemorabiliaMaterials"', "materials_id", "materials", record.get("materials"))
-    manufacturer_id = _lookup_required_value(cur, '"MemorabiliaManufacturer"', "manufacturer_id", "manufacturer", record.get("manufacturer"))
-    sponsor_logos_id = _lookup_required_value(cur, '"MemorabiliaSponsorLogo"', "sponsor_logos_id", "sponsor_logos", record.get("sponsor_logos"))
-
-    sport_id = _lookup_required_value(cur, '"MemorabiliaSport"', "sport_id", "sport", record.get("sport"))
-    league = _text(record.get("league")) or unknown
-    team = _text(record.get("team")) or unknown
-    league_team_id = _lookup_bigint(
-        cur, '"MemorabiliaLeagueTeam"', "league_team_id",
-        "league = %s AND team = %s", (league, team), {"league": league, "team": team},
-    )
-    player_id = _lookup_required_value(cur, '"MemorabiliaPlayer"', "player_id", "player", record.get("player"))
-
-    driver_id = _lookup_required_value(cur, '"MemorabiliaDriver"', "driver_id", "driver", record.get("driver"))
-    series = _text(record.get("series")) or unknown
-    race_event = _text(record.get("race_event")) or unknown
-    series_race_id = _lookup_bigint(
-        cur, '"MemorabiliaSeriesRace"', "series_race_id",
-        "series = %s AND race_event = %s", (series, race_event), {"series": series, "race_event": race_event},
-    )
-    vehicle_model_id = _lookup_required_value(cur, '"MemorabiliaVehicleModel"', "vehicle_model_id", "vehicle_model", record.get("vehicle_model"))
-    auto_type_id = _lookup_required_value(
-        cur, '"MemorabiliaAutomobiliaType"', "auto_memorabilia_type_id",
-        "auto_memorabilia_type", record.get("auto_memorabilia_type"),
-    )
-
-    franchise_id = _lookup_required_value(cur, '"MemorabiliaFranchise"', "franchise_id", "franchise", record.get("franchise"))
-    character_id = _lookup_required_value(cur, '"MemorabiliaCharacter"', "character_id", '"character"', record.get("character"))
-    actor_creator_id = _lookup_required_value(cur, '"MemorabiliaActorCreator"', "actor_or_creator_id", "actor_or_creator", record.get("actor_or_creator"))
-    media_type_id = _lookup_required_value(cur, '"MemorabiliaMediaType"', "media_type_id", "media_type", record.get("media_type"))
-    publisher_id = _lookup_required_value(cur, '"MemorabiliaPublisherStudio"', "publisher_or_studio_id", "publisher_or_studio", record.get("publisher_or_studio"))
-    genre_id = _lookup_required_value(cur, '"MemorabiliaGenre"', "genre_id", "genre", record.get("genre"))
-
-    existing = _select_one(
-        cur,
-        'SELECT memorabilia_id, sports_feature_id, automotive_features_id, pop_culture_features_id '
-        'FROM "MemorabiliaFeatures" WHERE auction_lot_id = %s',
-        (auction_lot_id,),
-    )
-    if existing:
-        memorabilia_id, sports_feature_id, automotive_features_id, pop_culture_features_id = existing
-    else:
-        memorabilia_id = _next_bigint(cur, '"MemorabiliaFeatures"', "memorabilia_id")
-        sports_feature_id = _next_bigint(cur, '"MemorabiliaSportFeatures"', "sports_feature_id")
-        automotive_features_id = _next_bigint(cur, '"MemorabiliaAutomotiveFeature"', "automotive_features_id")
-        pop_culture_features_id = _next_bigint(cur, '"MemorabiliaPopCultureFeatures"', "pop_culture_features_id")
-
-    cur.execute(
-        '''
-        INSERT INTO "MemorabiliaSportFeatures" (
-            sports_feature_id, sport_id, league_team_id, player_id,
-            jersey_number, game_used, rookie_item, match_event
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (sports_feature_id) DO UPDATE SET
-            sport_id = EXCLUDED.sport_id,
-            league_team_id = EXCLUDED.league_team_id,
-            player_id = EXCLUDED.player_id,
-            jersey_number = EXCLUDED.jersey_number,
-            game_used = EXCLUDED.game_used,
-            rookie_item = EXCLUDED.rookie_item,
-            match_event = EXCLUDED.match_event
-        ''',
-        (
-            sports_feature_id, sport_id, league_team_id, player_id,
-            _text(record.get("jersey_number")), _bool_or_false(record.get("game_used")),
-            _bool_or_false(record.get("rookie_item")), _text(record.get("match_event")),
-        ),
-    )
-    cur.execute(
-        '''
-        INSERT INTO "MemorabiliaAutomotiveFeature" (
-            automotive_features_id, driver_id, series_race_id, race_used,
-            vehicle_model_id, auto_memorabilia_type_id
-        ) VALUES (%s, %s, %s, %s, %s, %s)
-        ON CONFLICT (automotive_features_id) DO UPDATE SET
-            driver_id = EXCLUDED.driver_id,
-            series_race_id = EXCLUDED.series_race_id,
-            race_used = EXCLUDED.race_used,
-            vehicle_model_id = EXCLUDED.vehicle_model_id,
-            auto_memorabilia_type_id = EXCLUDED.auto_memorabilia_type_id
-        ''',
-        (
-            automotive_features_id, driver_id, series_race_id,
-            _bool_or_false(record.get("race_used")), vehicle_model_id, auto_type_id,
-        ),
-    )
-    cur.execute(
-        '''
-        INSERT INTO "MemorabiliaPopCultureFeatures" (
-            pop_culture_features_id, franchise_id, character_id, actor_or_creator_id,
-            media_type_id, publisher_or_studio_id, issue_number, prop_used,
-            release_year, genre_id
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (pop_culture_features_id) DO UPDATE SET
-            franchise_id = EXCLUDED.franchise_id,
-            character_id = EXCLUDED.character_id,
-            actor_or_creator_id = EXCLUDED.actor_or_creator_id,
-            media_type_id = EXCLUDED.media_type_id,
-            publisher_or_studio_id = EXCLUDED.publisher_or_studio_id,
-            issue_number = EXCLUDED.issue_number,
-            prop_used = EXCLUDED.prop_used,
-            release_year = EXCLUDED.release_year,
-            genre_id = EXCLUDED.genre_id
-        ''',
-        (
-            pop_culture_features_id, franchise_id, character_id, actor_creator_id,
-            media_type_id, publisher_id, _text(record.get("issue_number")),
-            _bool_or_false(record.get("prop_used")), _int(record.get("release_year")), genre_id,
-        ),
-    )
-    cur.execute(
-        '''
-        INSERT INTO "MemorabiliaFeatures" (
-            memorabilia_id, auction_lot_id, title, personality_id, autographed,
-            signed_by, authentication_id, certification_number, year_of_issuance,
-            condition_id, dimensions, materials_id, limited_edition, edition_number,
-            provenance, manufacturer_id, sports_feature_id, automotive_features_id,
-            pop_culture_features_id, sponsor_logos_id
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (memorabilia_id) DO UPDATE SET
-            auction_lot_id = EXCLUDED.auction_lot_id,
-            title = EXCLUDED.title,
-            personality_id = EXCLUDED.personality_id,
-            autographed = EXCLUDED.autographed,
-            signed_by = EXCLUDED.signed_by,
-            authentication_id = EXCLUDED.authentication_id,
-            certification_number = EXCLUDED.certification_number,
-            year_of_issuance = EXCLUDED.year_of_issuance,
-            condition_id = EXCLUDED.condition_id,
-            dimensions = EXCLUDED.dimensions,
-            materials_id = EXCLUDED.materials_id,
-            limited_edition = EXCLUDED.limited_edition,
-            edition_number = EXCLUDED.edition_number,
-            provenance = EXCLUDED.provenance,
-            manufacturer_id = EXCLUDED.manufacturer_id,
-            sports_feature_id = EXCLUDED.sports_feature_id,
-            automotive_features_id = EXCLUDED.automotive_features_id,
-            pop_culture_features_id = EXCLUDED.pop_culture_features_id,
-            sponsor_logos_id = EXCLUDED.sponsor_logos_id
-        ''',
-        (
-            memorabilia_id, auction_lot_id, _text(record.get("title")), personality_id,
-            _bool_or_false(record.get("autographed")), _text(record.get("signed_by")) or unknown,
-            authentication_id, _text(record.get("certification_number")) or unknown,
-            _int(record.get("year_of_issuance")) or 0, condition_id,
-            _text(record.get("dimensions")) or unknown, materials_id,
-            _bool_or_false(record.get("limited_edition")), _text(record.get("edition_number")) or unknown,
-            _text(record.get("provenance")) or unknown, manufacturer_id, sports_feature_id,
-            automotive_features_id, pop_culture_features_id, sponsor_logos_id,
-        ),
-    )
 
 
 def _upsert_jet_tail(cur, auction_lot_id: str, record: dict[str, Any], make_model_id: int) -> None:
