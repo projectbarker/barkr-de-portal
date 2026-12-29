@@ -68,6 +68,89 @@ def test_matching_complete_pass_or_failure_reuses_byte_identical_evidence(tmp_pa
         assert bridge.resume_sot_result(child, target, same_source)["status"] == "PASS"
 
 
+@pytest.mark.parametrize('kind,count,expected_status', [
+    ('pass', 1, 'PASSED'), ('pass', 150, 'PASSED'),
+    ('warning', 1, 'WARNING'), ('ignored', 150, 'PASSED'),
+])
+def test_complete_sot_only_cached_run_retains_review_evidence_and_finishes(
+        tmp_path, monkeypatch, bridge, kind, count, expected_status):
+    import uuid
+    import sot_checker.checker as checker
+    from src import database, file_qa_engine
+
+    sample = json.loads((ROOT / 'sot_checker/examples/watch_valid.json').read_text())[0]
+    payload = [{**sample, 'ID': f'invalid-{index}' if kind == 'ignored' else str(uuid.uuid4()),
+                'source_name': 'Hindman' if kind == 'warning' else sample['source_name']}
+               for index in range(count)]
+    first, output, source = attempt(tmp_path, 1, payload=payload)
+    if kind == 'ignored':
+        bridge.sot_gate(first, ROOT / 'barkr-database-qa', output, source, 'initial')
+        accepted = tmp_path / 'accepted.json'
+        accepted.write_bytes((output / 'sot_report_original_issues.json').read_bytes())
+        first, output, source = attempt(tmp_path, 2, payload=payload)
+        first.accepted_findings_file = str(accepted)
+    original_source = source.read_bytes()
+    monkeypatch.setattr(database, 'connect', lambda *a: pytest.fail('SOT-only run connected to a database'))
+    monkeypatch.setattr(file_qa_engine, 'run_file_qa', lambda *a: pytest.fail('SOT-only run executed JSON QA'))
+    bridge.run(first)
+    fresh = json.loads((output / 'evidence.json').read_text())
+    assert len(fresh['review_records']) == count
+    child, target, same_source = attempt(tmp_path, 3, payload=payload, candidates=[first.run_id])
+    child.accepted_findings_file = first.accepted_findings_file
+    monkeypatch.setattr(checker, 'check_sot_json', lambda *a, **k: pytest.fail('Cached SOT was revalidated'))
+    bridge.events.clear()
+    original_read = Path.read_text
+    def bounded_read(path, *args, **kwargs):
+        assert path.name not in {'sot_report.json', 'evidence.json', 'sot_report_original_issues.json'}, 'Large cached evidence loaded into memory'
+        return original_read(path, *args, **kwargs)
+    with monkeypatch.context() as bounded:
+        bounded.setattr(Path, 'read_text', bounded_read)
+        bridge.run(child)
+    assert bridge.events[-1]['type'] == 'result' and bridge.events[-1]['status'] == expected_status
+    assert any('Reused matching SOT' in e.get('message', '') for e in bridge.events)
+    assert not any(e.get('name') in {'qa', 'connection', 'push'} for e in bridge.events)
+    assert bridge.events[-1]['counts']['checks'] > 0
+    evidence = json.loads((target / 'evidence.json').read_text())
+    assert evidence['review_records'] == fresh['review_records']
+    assert evidence['issues'] == fresh['issues']
+    assert bridge.events[-1]['counts']['ignored'] == (count if kind == 'ignored' else 0)
+    assert not list(target.glob('.sot-rows-*'))
+    assert source.read_bytes() == same_source.read_bytes() == original_source
+
+
+@pytest.mark.parametrize('missing', [True, False])
+def test_incomplete_cached_review_coverage_falls_back_without_leaking_spools(tmp_path, monkeypatch, bridge, missing):
+    import uuid
+    import sot_checker.checker as checker
+    from sot_checker.reuse import file_hash
+    sample = json.loads((ROOT / 'sot_checker/examples/watch_valid.json').read_text())[0]
+    payload = [{**sample, 'ID': str(uuid.uuid4())} for _ in range(150)]
+    first, output, source = attempt(tmp_path, 1, payload=payload)
+    bridge.run(first)
+    raw = json.loads((output / 'sot_report.json').read_text())
+    if missing:
+        raw.pop('review_records')
+    else:
+        raw['review_records'].pop()
+    (output / 'sot_report.json').write_text(json.dumps(raw))
+    manifest = json.loads((output / 'sot_reuse.json').read_text())
+    manifest['files']['sot_report.json'] = file_hash(output / 'sot_report.json')
+    (output / 'sot_reuse.json').write_text(json.dumps(manifest))
+    original_check = checker.check_sot_json
+    calls = []
+    def check(*args, **kwargs):
+        calls.append(True)
+        return original_check(*args, **kwargs)
+    monkeypatch.setattr(checker, 'check_sot_json', check)
+    child, target, same_source = attempt(tmp_path, 2, payload=payload, candidates=[first.run_id])
+    bridge.run(child)
+    assert calls == [True]
+    assert bridge.events[-1]['status'] == 'PASSED'
+    assert len(json.loads((target / 'evidence.json').read_text())['review_records']) == 150
+    assert not list(target.glob('.sot-rows-*'))
+    assert not list(target.glob('.sot-reuse-*.tmp'))
+
+
 @pytest.mark.parametrize("change", ["file", "rules", "checker", "ignores", "owner", "mode", "filename", "corrupt-manifest", "corrupt-report", "missing-report"])
 def test_mismatches_or_incomplete_artifacts_run_fresh_validation(tmp_path, monkeypatch, bridge, change):
     import sot_checker.checker as checker

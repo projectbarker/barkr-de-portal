@@ -106,6 +106,7 @@ def restore(args, output, source, fingerprint, *, notice=lambda message: None):
         candidate = root / run_id / "artifacts"
         temporary = []
         committed = []
+        details = None
         try:
             if candidate.is_symlink() or candidate.resolve() != candidate.absolute():
                 continue
@@ -150,14 +151,25 @@ def restore(args, output, source, fingerprint, *, notice=lambda message: None):
                         digest.update(chunk); writer.write(chunk)
                 if digest.hexdigest() != expected:
                     raise ValueError("SOT artifact checksum changed")
+            if args.mode == 'input' and report is not None:
+                # Checkpoints deliberately omit large arrays. Restore them from
+                # the complete report only after its retained bytes are verified.
+                raw_report = next(path for path, destination in temporary if destination.name == 'sot_report.json')
+                details = _restore_review_details(raw_report, counts, output)
+                report.update(details['values'])
             # Commit only after every retained artifact is verified. The raw
             # evidence remains byte-for-byte the original validation evidence.
             for temporary_path, destination in temporary:
                 os.replace(temporary_path, destination)
                 committed.append(destination)
+            if details is not None:
+                from .streaming import mark_completed_spills
+                mark_completed_spills(details['folder'], output / 'sot_report.json')
             return {"status": saved["status"], "counts": counts, "report": report,
                     "files": files, "source_run_id": run_id, "validated_run_id": saved.get("validated_run_id", run_id)}
         except (OSError, ValueError, TypeError, AttributeError):
+            if details is not None:
+                _discard_review_details(details)
             for destination in committed:
                 destination.unlink(missing_ok=True)
             notice("A saved SOT result could not be verified; trying another match or fresh validation.")
@@ -165,3 +177,40 @@ def restore(args, output, source, fingerprint, *, notice=lambda message: None):
             for temporary_path, _ in temporary:
                 temporary_path.unlink(missing_ok=True)
     return None
+
+
+def _discard_review_details(details):
+    for writer in details['writers'].values():
+        writer.clear()
+    folder = details['folder']
+    if folder.exists():
+        (folder / '.complete.json').unlink(missing_ok=True)
+        folder.rmdir()
+
+
+def _restore_review_details(path, counts, output):
+    from .streaming import RowWriter, iter_report_arrays
+    folder = output / ('.sot-rows-' + uuid4().hex)
+    writers = {name: RowWriter(folder, name) for name in ('review_records', 'ignored_issues')}
+    details = {'folder': folder, 'writers': writers}
+    seen = set()
+    try:
+        with path.open(encoding='utf-8') as handle:
+            for name, row in iter_report_arrays(handle, {'review_records', 'issues'}, seen=seen):
+                if not isinstance(row, dict):
+                    raise ValueError('Invalid saved SOT review evidence')
+                if name == 'issues':
+                    # A reusable PASS/WARNING has no active errors: raw failures
+                    # in its immutable report are the accepted Ignore findings.
+                    writers['ignored_issues'].append({**row, 'status': 'IGNORED', 'severity': 'INFO'})
+                else:
+                    writers['review_records'].append(row)
+        if (seen != {'review_records', 'issues'}
+                or writers['review_records'].count != counts['records']
+                or writers['ignored_issues'].count != counts['ignored']):
+            raise ValueError('Incomplete saved SOT review evidence')
+        details['values'] = {name: writer.finish() for name, writer in writers.items()}
+        return details
+    except Exception:
+        _discard_review_details(details)
+        raise
